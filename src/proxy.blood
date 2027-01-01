@@ -159,7 +159,7 @@ pub fn handle_request(
     req: http.Request,
     state: GatewayState,
     m: weir.telemetry.WeirMetrics,
-) -> http.Response needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+) -> http.Response needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let path_str = std.text.from_utf8_slice(req.path()) catch {
         std.Malformed { .. } => return json_error(400, "invalid_path", "Invalid UTF-8 request path")
     }
@@ -329,7 +329,13 @@ pub fn handle_request(
                         if !pr.mutated_body.is_empty() {
                             effective_body = pr.mutated_body.clone()
                         } else if !pr.mutated_input_text.is_empty() && !canon_req.input_text.is_empty() {
-                            effective_body = effective_body.replace(canon_req.input_text, pr.mutated_input_text)
+                            let enc_orig = std.json.encode<str>(canon_req.input_text)
+                            let enc_new = std.json.encode<str>(pr.mutated_input_text)
+                            if effective_body.contains(enc_orig) {
+                                effective_body = effective_body.replace(enc_orig, enc_new)
+                            } else {
+                                effective_body = effective_body.replace(canon_req.input_text, pr.mutated_input_text)
+                            }
                         }
                         canon_req = weir.ir.project_request(path_str, target.upstream_name, up.protocol, effective_body)
                     }

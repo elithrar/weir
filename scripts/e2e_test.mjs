@@ -234,6 +234,10 @@ async function main() {
   const weirProc = spawn(WEIR_BIN, ["serve", "--config", cfgPath], {
     cwd: tmpDir,
     detached: true,
+    env: {
+      ...process.env,
+      WEIR_KEY_AUDIT_HMAC_V1: "e2e-host-managed-hmac-secret-32bytes!!",
+    },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let weirLogs = "";
@@ -305,6 +309,21 @@ async function main() {
       body: JSON.stringify({ model: "gpt-5", input: "hello" }),
     });
     assert.equal(r3.status, 401);
+
+    // Test C2: Cross-provider translation (Codex CLI /v1/responses -> Anthropic /v1/messages)
+    const r4 = await fetch(`${weirUrl}/v1/responses`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-api-key": "sk-ant-cross-provider",
+      },
+      body: JSON.stringify({ model: "claude-sonnet-4-6", stream: true, input: "Say hi" }),
+    });
+    const sse4 = await r4.text();
+    assert.equal(r4.status, 200, `Cross-provider failed: ${sse4}`);
+    assert.equal(r4.headers.get("x-weir-upstream"), "anthropic");
+    assert.ok(sse4.includes("response.output_text.delta"), `Expected OpenAI Responses SSE delta, got:\n${sse4}`);
+    assert.ok(sse4.includes("Hello from Claude!"), `Expected translated text, got:\n${sse4}`);
 
     // Wait briefly for ctx.waitUntil() async OLAP tap to land
     await new Promise((r) => setTimeout(r, 400));

@@ -46,6 +46,8 @@ pub struct KeyFingerprintEntry {
 @derive(std.Json, Eq, Show)
 pub struct JwtIssuerConfig {
     pub issuer: str
+    pub algorithm: str = "HS256" // "HS256" | "HS384" | "HS512" | "EdDSA"
+    pub key_ref: str = ""        // "env:WEIR_JWT_KEY" or "file:/run/secrets/jwt.key"
     pub jwks_url: str = ""
     pub audience: str = ""
     pub groups_claim: str = "groups"
@@ -212,6 +214,19 @@ pub fn validate(cfg: WeirConfig, manifests: Map<str, InterceptorManifest>) -> Ve
 
     if cfg.upstreams.len() == 0 {
         errors.push("config: at least one upstream must be configured")
+    }
+    if cfg.workerd.isolate_memory_mb > 3584 {
+        errors.push("workerd.isolate_memory_mb (${cfg.workerd.isolate_memory_mb}) exceeds workerd maximum of 3584 MiB")
+    }
+
+    // Validate manifests themselves
+    let mk = manifests.keys_view()
+    for mname in mk {
+        if manifests.get_view(mname) is .Some(m) {
+            if m.capabilities.http.enabled && m.capabilities.http.allowed_hosts.len() == 0 {
+                errors.push("interceptor '${mname}': capabilities.http.enabled=true requires non-empty allowed_hosts")
+            }
+        }
     }
 
     // Check model_routes point to declared upstreams

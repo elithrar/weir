@@ -4,7 +4,7 @@ namespace weir
 layer WeirApp(
     shared_state: std.sync.Shared<std.sync.Mutex<weir.proxy.GatewayState>>,
     shared_metrics: weir.telemetry.WeirMetrics,
-): http.App needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+): http.App needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/healthz", 1)?
         b.add(http.Method.Get, "/metrics", 2)?
@@ -109,7 +109,7 @@ priv fn resolve_dispatcher_path(config_path: str, dispatcher_path: str) -> str n
     std.path.normalize(dispatcher_path)
 }
 
-priv fn run_cli() needs { std.sys.Host, http.Client } fails { weir.config.ConfigError, std.sys.IoError, std.Malformed, std.json.Bad, metrics.Error, http.RouteConflict } {
+priv fn run_cli() needs { std.sys.Host, http.Client, crypto.Crypto } fails { weir.config.ConfigError, std.sys.IoError, std.Malformed, std.json.Bad, metrics.Error, http.RouteConflict } {
     let args = std.os.args()
     if args.len() == 0 {
         print_usage()
@@ -147,14 +147,16 @@ priv fn run_cli() needs { std.sys.Host, http.Client } fails { weir.config.Config
         let run_external = external_flag || state.config.workerd.external
         let has_interceptors = state.interceptors.len() > 0
 
+        let pid = std.sys.Process.pid()
+        let staged_disp = ".weir.${pid}.dispatcher.js.tmp"
+        let capnp_path = ".weir.${pid}.workerd.capnp.tmp"
+
         let child_opt: Option<std.sys.IoChild> = if !run_external && has_interceptors {
             let disp = resolve_dispatcher_path(cfg_path, state.config.workerd.dispatcher_path)?
             let disp_src = std.sys.Fs.read_text(disp)?
-            let staged_disp = ".weir.dispatcher.js.tmp"
             std.sys.Fs.write(staged_disp, std.bytes.of_str(disp_src))?
 
             let capnp = weir.workerd.generate_capnp(state.config, staged_disp)
-            let capnp_path = ".weir.workerd.capnp.tmp"
             std.sys.Fs.write(capnp_path, std.bytes.of_str(capnp))?
 
             let wcmd = std.sys.command(state.config.workerd.binary)

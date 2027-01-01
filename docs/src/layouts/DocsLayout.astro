@@ -1,0 +1,134 @@
+---
+import "../styles/oscilloscope.css";
+
+interface Props {
+  title?: string;
+  description?: string;
+}
+
+const {
+  title = "weir — a self-hosted LLM gateway with dynamic code execution",
+  description = "A self-hosted LLM gateway in Blood with isolated workerd dynamic interceptors, pass-through auth, and built-in OTel latency visibility.",
+} = Astro.props;
+
+const canonicalUrl = "https://weir.questionable.services/";
+const ogImage = "https://weir.questionable.services/og.png";
+---
+
+<!doctype html>
+<html lang="en" data-theme="oscilloscope">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <link rel="icon" type="image/svg+xml" href="/weir-logo.svg" />
+    <link rel="canonical" href={canonicalUrl} />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="weir" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:url" content={canonicalUrl} />
+    <meta property="og:image" content={ogImage} />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="weir — a self-hosted LLM gateway with dynamic code execution" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content={title} />
+    <meta name="twitter:description" content={description} />
+    <meta name="twitter:image" content={ogImage} />
+    <script is:inline>
+      (() => {
+        try {
+          const saved = localStorage.getItem("weir-osc-mode");
+          const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+          if (saved === "dark" || (!saved && prefersDark)) {
+            document.documentElement.setAttribute("data-mode", "dark");
+          }
+        } catch {}
+      })();
+    </script>
+  </head>
+  <body>
+    <header class="osc-topbar">
+      <div class="osc-topbar-inner">
+        <nav class="osc-top-links" aria-label="Sections">
+          <a href="#flow">Flow</a>
+          <a href="#config">Config</a>
+          <a href="#interceptors">Interceptors</a>
+          <a href="#clients">Clients</a>
+        </nav>
+        <a href="/" class="osc-logo-link" aria-label="weir home">
+          <img src="/weir-logo.svg" alt="weir" class="osc-logo-img" width="56" height="28" />
+        </a>
+        <div class="osc-top-controls">
+          <a class="osc-key" href="https://github.com/elithrar/weir" rel="noreferrer">GitHub ↗</a>
+          <button type="button" class="osc-key" id="osc-mode-toggle" aria-label="Toggle light and dark mode">
+            MODE
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <div class="osc-page">
+      <main class="osc-sheet">
+        <slot />
+      </main>
+    </div>
+
+    <footer class="osc-footer">
+      <span>weir · Blood + workerd · BSD-3-Clause</span>
+      <span>weir.questionable.services</span>
+    </footer>
+
+    <script is:inline>
+      (() => {
+        // Light/dark mode toggle
+        const btn = document.getElementById("osc-mode-toggle");
+        const root = document.documentElement;
+        const syncMode = () => {
+          const dark = root.getAttribute("data-mode") === "dark";
+          if (btn) btn.textContent = dark ? "LIGHT" : "DARK";
+        };
+        syncMode();
+        btn?.addEventListener("click", () => {
+          const next = root.getAttribute("data-mode") === "dark" ? "light" : "dark";
+          if (next === "dark") root.setAttribute("data-mode", "dark");
+          else root.removeAttribute("data-mode");
+          try { localStorage.setItem("weir-osc-mode", next); } catch {}
+          syncMode();
+        });
+
+        // Accessible Oscilloscope tab switcher (Codex / Claude / OpenCode)
+        document.querySelectorAll("[data-osc-tabs]").forEach((container) => {
+          const tabs = Array.from(container.querySelectorAll('[role="tab"]'));
+          const panels = Array.from(container.querySelectorAll('[role="tabpanel"]'));
+          const activate = (targetTab, focus = false) => {
+            const id = targetTab.getAttribute("aria-controls");
+            tabs.forEach((t) => {
+              const active = t === targetTab;
+              t.setAttribute("aria-selected", active ? "true" : "false");
+              t.tabIndex = active ? 0 : -1;
+            });
+            panels.forEach((p) => {
+              p.hidden = p.id !== id;
+            });
+            if (focus) targetTab.focus();
+          };
+          tabs.forEach((tab, idx) => {
+            tab.addEventListener("click", () => activate(tab));
+            tab.addEventListener("keydown", (e) => {
+              if (e.key === "ArrowRight") {
+                e.preventDefault();
+                activate(tabs[(idx + 1) % tabs.length], true);
+              } else if (e.key === "ArrowLeft") {
+                e.preventDefault();
+                activate(tabs[(idx - 1 + tabs.length) % tabs.length], true);
+              }
+            });
+          });
+        });
+      })();
+    </script>
+  </body>
+</html>

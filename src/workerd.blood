@@ -10,8 +10,11 @@ pub struct WireInterceptor {
     pub holdback_bytes: u64 = 0
     pub code_sha256: str
     pub manifest_sha256: str
+    pub secrets_sha256: str = ""
     pub code: str
     pub manifest: weir.config.InterceptorManifest
+    pub host_secrets: Map<str, str> = Map.new()
+    pub host_keys: Map<str, str> = Map.new()
 }
 
 @derive(std.Json, Eq, Show)
@@ -138,14 +141,38 @@ pub fn generate_capnp(cfg: weir.config.WeirConfig, dispatcher_path: str) -> str 
     out
 }
 
-/// Resolves matched steps against the loaded interceptor bundle map.
+/// Resolves matched steps against the loaded interceptor bundle map and hydrates
+/// host-only secrets/keys for `EgressProxy` and `CryptoBinding` (never exposed to isolates).
 pub fn resolve_wire_steps(
     steps: Vec<weir.config.InterceptorStep>,
     loaded: Map<str, weir.config.LoadedInterceptor>,
-) -> Vec<WireInterceptor> {
+) -> Vec<WireInterceptor> needs { std.sys.Env, std.sys.Fs } {
     let out: Vec<WireInterceptor> = []
     for step in steps {
         if loaded.get_view(step.interceptor) is .Some(li) {
+            let h_secrets: Map<str, str> = Map.new()
+            let sec_fp: str = ""
+            let ckeys = li.manifest.capabilities.http.credentials.keys_view()
+            for host in ckeys {
+                if li.manifest.capabilities.http.credentials.get_view(host) is .Some(cred_ref) {
+                    let val = resolve_host_secret(cred_ref.to_owned())
+                    if !val.is_empty() {
+                        sec_fp.push("${cred_ref}:${weir.config.sha256_hex(val)};")
+                        h_secrets.insert(cred_ref.to_owned(), move val)
+                    }
+                }
+            }
+
+            let h_keys: Map<str, str> = Map.new()
+            for kref in li.manifest.capabilities.crypto.keys {
+                let env_name = "WEIR_KEY_${to_env_ident(kref)}"
+                let val = std.sys.Env.var(env_name) ?? ""
+                if !val.is_empty() {
+                    sec_fp.push("key:${kref}:${weir.config.sha256_hex(val)};")
+                    h_keys.insert(kref.clone(), move val)
+                }
+            }
+
             out.push(WireInterceptor {
                 name: li.name.clone(),
                 mode: step.mode.clone(),
@@ -154,12 +181,43 @@ pub fn resolve_wire_steps(
                 holdback_bytes: step.stream.holdback_bytes,
                 code_sha256: li.code_sha256.clone(),
                 manifest_sha256: li.manifest_sha256.clone(),
+                secrets_sha256: if sec_fp.is_empty() { "" } else { weir.config.sha256_hex(sec_fp)[0..12].clone() },
                 code: li.code.clone(),
                 manifest: li.manifest.clone(),
+                host_secrets: move h_secrets,
+                host_keys: move h_keys,
             })
         }
     }
     out
+}
+
+priv fn resolve_host_secret(cred_ref: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if cred_ref.starts_with("secret:") {
+        let name = cred_ref[7..cred_ref.len()].clone()
+        let env_name = "WEIR_SECRET_${to_env_ident(name)}"
+        return std.sys.Env.var(env_name) ?? ""
+    }
+    weir.auth.resolve_credential_ref(cred_ref)
+}
+
+priv fn to_env_ident(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+        } else if (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+            out.push_byte(b)
+        } else {
+            out.push_byte('_')
+        }
+        i += 1
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => ""
+    }
 }
 
 /// Calls `POST http://<workerd_addr>/dispatch/auth` and records built-in OTel/Prometheus timings.

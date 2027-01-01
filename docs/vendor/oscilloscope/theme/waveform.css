@@ -1,0 +1,29 @@
+/* Transparent rightward-flowing sine waveform for live audio and dictation.
+   Override --osc-waveform-* tokens on the component or any ancestor to customize colors. */
+:where([data-theme="oscilloscope"]) {
+  .osc-waveform {
+    display: block;
+    position: relative;
+    inline-size: 100%;
+    block-size: 3rem;
+    background: var(--osc-waveform-bg, transparent);
+
+    &[hidden] {
+      display: none;
+    }
+
+    & > canvas {
+      display: block;
+      inline-size: 100%;
+      block-size: 100%;
+    }
+  }
+}
+
+@media (forced-colors: active) {
+  :where([data-theme="oscilloscope"]) .osc-waveform > canvas {
+    color: CanvasText !important;
+    border-inline-color: GrayText !important;
+    border-block-color: CanvasText !important;
+  }
+}

@@ -1,0 +1,178 @@
+/* Set the theme on <html> so body-level Kumo portals share the same instrument. */
+:where([data-theme="oscilloscope"]) {
+  color-scheme: light;
+  --osc-mono: "Fira Mono", "SFMono-Regular", Consolas, monospace;
+  --osc-shell: light-dark(#ccccc3, #000);
+  --osc-panel: light-dark(#e9e8df, #000);
+  --osc-shade: light-dark(#ddddd3, #0a0b0a);
+  --osc-paper: light-dark(#f5f4ed, #161714);
+  --osc-lit: light-dark(#fdfcf6, #252622);
+  --osc-ink: light-dark(#20231f, #f5f4ed);
+  --osc-muted: light-dark(#595b52, #c5c6bb);
+  --osc-edge: light-dark(#393b35, #a5a79d);
+  --osc-rule: light-dark(#abada2, #696c61);
+  --osc-faint: light-dark(#cccdc2, #484c43);
+  --osc-blue: #163fc6;
+  --osc-level: light-dark(var(--osc-blue), #7da4ff);
+  --osc-deep: #0d2e9b;
+  --osc-link: light-dark(#143ab9, #afc7ff);
+  --osc-focus: light-dark(#143dcd, #ffdf72);
+  --osc-tint: light-dark(#d7e0ff, #203c74);
+  --osc-bevel: inset 1px 1px light-dark(white, #ffffff30), inset -1px -1px #191b1760;
+  --osc-well: inset 1px 1px #191b1738, inset -1px -1px light-dark(white, #ffffff21);
+  --osc-float: 0 0 0 1px var(--osc-edge), var(--osc-bevel), 3px 3px 0 1px #11173138;
+  --osc-small: 0.6875rem;
+  --osc-label: 0.75rem;
+  --osc-body: 0.8125rem;
+  --osc-key-xs: 1.4375rem;
+  --osc-key-sm: 1.625rem;
+  --osc-key: 2rem;
+  --osc-key-lg: 2.375rem;
+
+  --font-sans: var(--osc-mono);
+  --font-mono: var(--osc-mono);
+  --default-font-family: var(--osc-mono);
+  --default-mono-font-family: var(--osc-mono);
+  --font-weight-semibold: 500;
+  --font-weight-bold: 500;
+  --text-xs: var(--osc-small);
+  --text-sm: var(--osc-label);
+  --text-base: var(--osc-body);
+  --text-lg: 0.9375rem;
+  --text-xs--line-height: 1.4;
+  --text-sm--line-height: 1.45;
+  --text-base--line-height: 1.5;
+  --text-lg--line-height: 1.4;
+
+  --text-color-kumo-default: var(--osc-ink);
+  --text-color-kumo-strong: light-dark(#10120e, #fff);
+  --text-color-kumo-subtle: var(--osc-muted);
+  --text-color-kumo-inverse: var(--osc-paper);
+  --text-color-kumo-inactive: light-dark(#6b6d64, #afb2a6);
+  --text-color-kumo-placeholder: light-dark(#676960, #b7bbaf);
+  --text-color-kumo-brand: var(--osc-link);
+  --text-color-kumo-link: var(--osc-link);
+  --text-color-kumo-info: light-dark(#102ca0, #c3d6ff);
+  --text-color-kumo-success: light-dark(#16583d, #a2eed1);
+  --text-color-kumo-warning: light-dark(#764300, #ffe491);
+  --text-color-kumo-danger: light-dark(#992808, #ffb59b);
+  --text-color-kumo-badge-neutral-subtle: var(--osc-ink);
+  --text-color-kumo-badge-orange-subtle: var(--text-color-kumo-warning);
+  --text-color-kumo-badge-teal-subtle: light-dark(#0b565c, #abf3f7);
+  --text-color-kumo-badge-inverted: var(--osc-panel);
+
+  /* Kumo's raw neutral ramp is fixed from light to dark. Semantic colors
+     below choose the appropriate tone for the current mode. */
+  --color-kumo-neutral-50: #fdfcf6;
+  --color-kumo-neutral-75: #f5f4ed;
+  --color-kumo-neutral-125: #e9e8df;
+  --color-kumo-neutral-450: #92958b;
+  --color-kumo-neutral-750: #42453d;
+  --color-kumo-neutral-850: #333530;
+  --color-kumo-neutral-925: #272925;
+  --color-kumo-neutral-950: #20231f;
+  --color-kumo-neutral-975: #1d1f1b;
+  --color-kumo-neutral-1000: #151714;
+  --color-kumo-canvas: var(--osc-shell);
+  --color-kumo-base: var(--osc-paper);
+  --color-kumo-elevated: var(--osc-panel);
+  --color-kumo-recessed: var(--osc-shade);
+  --color-kumo-tint: var(--osc-tint);
+  --color-kumo-contrast: var(--osc-ink);
+  --color-kumo-overlay: var(--osc-lit);
+  --color-kumo-control: var(--osc-paper);
+  --color-kumo-interact: var(--osc-link);
+  --color-kumo-fill: var(--osc-faint);
+  --color-kumo-fill-hover: light-dark(#d3d5ca, #4d5245);
+  --color-kumo-brand: var(--osc-blue);
+  --color-kumo-brand-hover: var(--osc-deep);
+  --color-kumo-line: var(--osc-edge);
+  --color-kumo-hairline: var(--osc-rule);
+  --color-kumo-focus: var(--osc-focus);
+  --color-kumo-shadow-edge: #20231f52;
+  --color-kumo-shadow-drop: #11173138;
+  --color-kumo-arrow-edge: var(--osc-edge);
+  --color-kumo-arrow-stroke: var(--osc-edge);
+  --color-kumo-info: var(--osc-link);
+  --color-kumo-info-tint: light-dark(#dce5ff, #203664);
+  --color-kumo-warning: light-dark(#8b5205, #f8db68);
+  --color-kumo-warning-tint: light-dark(#f8ebbd, #503817);
+  --color-kumo-danger: #a62d0c;
+  --color-kumo-danger-tint: light-dark(#f8e2d9, #4f271c);
+  --color-kumo-success: light-dark(#1d694e, #8cdeb1);
+  --color-kumo-success-tint: light-dark(#d4ebde, #1b4030);
+  --color-kumo-banner-info: var(--color-kumo-info-tint);
+  --color-kumo-banner-warning: var(--color-kumo-warning-tint);
+  --color-kumo-badge-secondary: var(--osc-shade);
+  --color-kumo-badge-red: #a62d0c;
+  --color-kumo-badge-green: #196247;
+  --color-kumo-badge-orange: #f8cc5f;
+  --color-kumo-badge-purple: #6245a1;
+  --color-kumo-badge-teal: #086469;
+  --color-kumo-badge-teal-subtle: light-dark(#cce9e6, #204744);
+  --color-kumo-badge-blue: var(--osc-blue);
+  --color-kumo-badge-neutral: #585b51;
+  --color-kumo-badge-inverted: var(--osc-ink);
+
+  background-color: var(--osc-panel);
+  color: var(--osc-ink);
+  accent-color: var(--osc-blue);
+  font-family: var(--osc-mono);
+  line-height: 1.5;
+  &:not(:root),
+  & > body {
+    font-size: var(--osc-body);
+  }
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+:where([data-theme="oscilloscope"][data-mode="dark"], [data-mode="dark"] [data-theme="oscilloscope"]) {
+  color-scheme: dark;
+}
+:where([data-theme="oscilloscope"]) {
+  ::selection {
+    background-color: var(--osc-blue);
+    color: #fff;
+  }
+  :where(button, select, input, textarea, pre, code, kbd) {
+    font-family: var(--osc-mono);
+    font-variant-numeric: tabular-nums;
+  }
+  :where(b, strong) {
+    font-weight: 500;
+  }
+  /* Kumo also ships fixed radii (rounded-full, arbitrary values and squircle). */
+  :where(
+    [data-kumo-component],
+    [data-kumo-part],
+    [data-sidebar],
+    .skeleton-line,
+    [class*="kumo-"]:is(.rounded, [class*="rounded-"]),
+    :is([data-kumo-component], [data-kumo-part], .kumo-input-placeholder, .rdp-root)
+      :is(.rounded, [class*="rounded-"])
+  ) {
+    border-radius: 0;
+  }
+  :where(button, a, input, select, summary, [role="option"]) {
+    -webkit-tap-highlight-color: transparent;
+    touch-action: manipulation;
+  }
+  :where(
+    [role="listbox"],
+    [role="menu"],
+    [role="dialog"],
+    [data-sidebar],
+    pre,
+    .overflow-x-auto,
+    .overflow-y-auto
+  ) {
+    scrollbar-color: var(--osc-rule) transparent;
+    scrollbar-width: thin;
+  }
+  :where([data-kumo-component="Link"], .link-current) {
+    text-underline-offset: 0.2em;
+    text-decoration-thickness: 1px;
+  }
+}

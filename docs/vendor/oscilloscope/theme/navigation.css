@@ -1,0 +1,158 @@
+:where([data-theme="oscilloscope"]) {
+  [data-kumo-component="Tabs"][data-kumo-part="tab"],
+  [data-kumo-component="Breadcrumbs"],
+  [data-sidebar="group-label"],
+  [data-kumo-component="TableOfContents"] {
+    text-transform: uppercase;
+    font-size: var(--osc-label);
+    letter-spacing: 0.025em;
+    font-weight: 400;
+  }
+  .kumo-tabs-list {
+    & [role="tab"][aria-selected="true"],
+    & [role="tab"]:hover:not([data-disabled]) {
+      color: var(--osc-link);
+    }
+    & [role="tab"]:focus-visible {
+      outline-offset: -3px;
+    }
+  }
+  :has(> [data-kumo-component="Tabs"][data-kumo-part="track"]) {
+    inline-size: fit-content;
+    max-inline-size: 100%;
+    block-size: var(--osc-key);
+    &.h-5\.5 {
+      block-size: var(--osc-key-sm);
+    }
+    & > .kumo-tabs-list,
+    & > [data-kumo-part="track"] {
+      block-size: 100%;
+    }
+    box-shadow: 0 0 0 1px var(--osc-edge);
+    & [data-kumo-part="track"] {
+      background: var(--osc-panel);
+    }
+    & [data-kumo-part="tab"] + [data-kumo-part="tab"] {
+      box-shadow: inset 1px 0 var(--osc-edge);
+    }
+    /* A measured pill can extend beyond a resized list and trigger a false
+       overflow button. Paint the selection on the tab itself. */
+    & > .kumo-tabs-list > [data-kumo-part="indicator"] {
+      display: none;
+    }
+    & > .kumo-tabs-list > [role="tab"][aria-selected="true"] {
+      background-color: var(--osc-ink);
+      color: var(--osc-panel);
+      outline-color: currentColor;
+    }
+    & > .kumo-tabs-list[data-overflowing] {
+      top: 0;
+      height: 100%;
+      margin-inline: 0;
+      padding: 0;
+    }
+  }
+  [data-kumo-component="Toolbar"] {
+    box-shadow:
+      0 0 0 1px var(--osc-edge),
+      var(--osc-bevel);
+    & :is([data-kumo-component^="Toolbar."], .kumo-input-placeholder) {
+      border-block: 0;
+      border-inline-end: 0;
+      box-shadow: none;
+      font-size: var(--osc-label);
+    }
+    & > :first-child {
+      border-inline-start: 0;
+    }
+    & :is(button, a) {
+      text-transform: uppercase;
+      letter-spacing: 0.025em;
+      &:hover:not(:disabled) {
+        background: var(--osc-tint);
+      }
+      &[aria-pressed="true"] {
+        background: var(--osc-ink);
+        color: var(--osc-panel);
+      }
+    }
+  }
+  [data-kumo-component="MenuBar"] {
+    background: var(--osc-paper);
+    box-shadow: inset -1px 0 var(--osc-rule);
+    &:hover {
+      background: var(--osc-tint);
+    }
+    &:is(.bg-kumo-base, [aria-pressed="true"], [aria-selected="true"]) {
+      background: var(--osc-ink);
+      color: var(--osc-panel);
+    }
+  }
+  [data-sidebar-wrapper] {
+    --sidebar-bg: var(--osc-shade);
+    --sidebar-active-bg: var(--osc-paper);
+  }
+  [data-sidebar="header"] {
+    height: 3rem;
+    background-color: var(--osc-panel);
+  }
+  [data-sidebar="group-label"] {
+    color: var(--osc-muted);
+    letter-spacing: 0.055em;
+  }
+  [data-sidebar="menu-button"],
+  [data-sidebar="menu-sub-button"] {
+    font-size: var(--osc-body);
+    &:hover {
+      background: var(--osc-panel);
+    }
+    &[data-active] {
+      background-color: var(--osc-paper);
+      box-shadow: inset 3px 0 var(--osc-link);
+      color: var(--osc-link);
+    }
+    &:dir(rtl)[data-active] {
+      box-shadow: inset -3px 0 var(--osc-link);
+    }
+  }
+  [data-sidebar="menu-badge"] {
+    background-color: var(--osc-paper);
+    border: 1px solid var(--osc-rule);
+    font-size: var(--osc-small);
+  }
+  [data-sidebar="footer"] {
+    font-size: var(--osc-label);
+    color: var(--osc-muted);
+    border-color: var(--osc-rule);
+  }
+  [data-kumo-component="TableOfContents"] {
+    text-overflow: clip;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    &[aria-current="true"] {
+      border-color: var(--osc-link);
+      color: var(--osc-link);
+    }
+  }
+  [data-kumo-component="Breadcrumbs"] {
+    color: var(--osc-link);
+    &:hover {
+      text-decoration: underline;
+    }
+  }
+  [data-slot="pagination"] {
+    font-size: var(--osc-label);
+    flex-wrap: wrap;
+    row-gap: 0.625rem;
+    & [data-slot="pagination-info"] {
+      color: var(--osc-muted);
+    }
+    & [data-slot="pagination-page-size"] {
+      text-transform: uppercase;
+    }
+    & [data-slot="pagination-controls"] {
+      flex-grow: 0;
+      margin-inline-start: auto;
+    }
+  }
+}

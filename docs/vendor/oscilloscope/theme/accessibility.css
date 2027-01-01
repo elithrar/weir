@@ -1,0 +1,155 @@
+:where([data-theme="oscilloscope"]) {
+  :where(
+    button,
+    a,
+    input,
+    textarea,
+    select,
+    summary,
+    [tabindex],
+    [role="checkbox"],
+    [role="radio"]
+  ):focus-visible {
+    outline: 2px solid var(--osc-focus);
+    outline-offset: 2px;
+  }
+  .kumo-input-placeholder:has(input:focus-visible),
+  .cursor-grab:has(input[type="range"]:focus-visible),
+  label[data-kumo-part="item-label"]:has(.sr-only:focus-visible) {
+    outline: 2px solid var(--osc-focus);
+    outline-offset: 2px;
+    & input:focus-visible {
+      outline: none;
+    }
+  }
+  :where(
+    [data-kumo-part="tab"],
+    [data-kumo-part="menu-button"],
+    .rdp-day_button,
+    pre.shiki
+  ):focus-visible {
+    outline-offset: -3px;
+  }
+}
+@media (pointer: coarse) {
+  :where([data-theme="oscilloscope"]) {
+    --osc-key-xs: 1.875rem;
+    --osc-key-sm: 2.125rem;
+    --osc-key: 2.375rem;
+    --osc-key-lg: 2.75rem;
+    [data-kumo-component="InlineCopyText"] > svg {
+      opacity: 1;
+    }
+    :is([role="menu"], [role="listbox"]):has([data-kumo-component], [role="option"][class*="kumo-"])
+      :is([role="option"], [role^="menuitem"]) {
+      min-block-size: 2.75rem;
+    }
+    .w-fit.flex-col.select-none:has(.grid-cols-7 button) {
+      & .relative {
+        inline-size: min(15.75rem, 100%);
+      }
+      & input {
+        font-size: 1rem;
+      }
+      & .grid-cols-7 button {
+        min-block-size: var(--osc-key-sm);
+      }
+    }
+    /* Avoid focus zoom on iOS without disabling pinch-to-zoom. */
+    :is(input, textarea).kumo-input-placeholder,
+    .kumo-input-placeholder :is(input, textarea) {
+      --osc-field-font: max(1rem, 16px);
+    }
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  /* Kumo Loader uses SVG animation, independent of CSS animation-duration. */
+  :where([data-theme="oscilloscope"]) svg[role="status"] circle {
+    transform: none !important;
+    stroke-dasharray: 45 15 !important;
+    stroke-dashoffset: 0 !important;
+  }
+  :where([data-theme="oscilloscope"])
+    :where(
+      [data-kumo-component],
+      [data-kumo-part],
+      [data-sidebar],
+      [class*="transition-"],
+      [class*="animate-"],
+      .skeleton,
+      .kumo-chart-shimmer
+    ),
+  :where([data-theme="oscilloscope"]) .skeleton-line::after {
+    transition-duration: 0s;
+    animation: none;
+  }
+}
+@media (prefers-contrast: more) {
+  :where([data-theme="oscilloscope"]) {
+    --osc-muted: light-dark(#3a3b37, #eee);
+    --osc-rule: light-dark(#686b60, #aeb2a5);
+    --osc-edge: var(--osc-ink);
+    --osc-focus: light-dark(#001d85, #ffec95);
+  }
+}
+@media (forced-colors: active) {
+  :where([data-theme="oscilloscope"]) {
+    --osc-focus: Highlight;
+    /* Preserve the backing only for fixed-color plots. SVG icons and controls
+       still use system colors, and layered canvases stay transparent. */
+    .osc-display canvas[data-zr-dom-id]:first-of-type,
+    .osc-display svg.osc-plot {
+      forced-color-adjust: none;
+      background-color: var(--osc-screen);
+    }
+    :is(
+      [data-kumo-part="popup"],
+      [role="dialog"],
+      [role="menu"],
+      [role="listbox"],
+      [role="meter"] > .bg-kumo-fill,
+      [role="switch"],
+      [role="switch"] > div,
+      [role="radio"],
+      [role="checkbox"],
+      .cursor-grab
+    ) {
+      outline: 1px solid CanvasText;
+    }
+    :is([aria-pressed="true"], [aria-selected="true"], [data-active="true"], [data-highlighted]) {
+      outline: 2px solid Highlight;
+      outline-offset: -3px;
+      text-decoration: underline;
+    }
+    .bg-kumo-recessed:has(input[type="range"]),
+    :has(> [data-kumo-component="Tabs"][data-kumo-part="track"]) {
+      outline: 1px solid CanvasText;
+    }
+    [data-kumo-part="item-label"]:has([role="radio"].sr-only[aria-checked="true"]),
+    [aria-current="page"],
+    [data-selected] .rdp-day_button {
+      text-decoration: underline;
+      outline: 2px solid Highlight;
+      outline-offset: -2px;
+    }
+    [role="meter"] > .bg-kumo-fill > div,
+    button[data-kumo-component="Switch"][role="switch"][aria-checked="true"],
+    .bg-kumo-recessed:has(input[type="range"]) .bg-kumo-overlay,
+    [role="radio"][aria-checked="true"] > span > span {
+      forced-color-adjust: none;
+      background: Highlight;
+    }
+    [role="switch"] > div {
+      forced-color-adjust: auto;
+    }
+    .cursor-grab,
+    .cursor-grab > span:has(output) {
+      outline: 1px solid CanvasText;
+      color: CanvasText;
+      background: Canvas;
+    }
+    :focus-visible {
+      outline: 2px solid Highlight;
+    }
+  }
+}

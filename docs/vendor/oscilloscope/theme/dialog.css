@@ -1,0 +1,91 @@
+/* The document stays put while the content below the title scrolls. */
+:root:where([data-theme="oscilloscope"]):has(.osc-dialog:modal) {
+  overflow: hidden;
+  scrollbar-gutter: stable;
+}
+
+:where([data-theme="oscilloscope"]) {
+  .osc-dialog {
+    box-sizing: border-box;
+    margin: auto;
+    padding: 5px;
+    width: 36rem;
+    max-width: min(96%, 100% - env(safe-area-inset-left) - env(safe-area-inset-right) - 12px);
+    max-height: min(94dvh, 100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 12px);
+    overflow: visible;
+    background: var(--osc-panel);
+    color: var(--osc-ink);
+    border: 1px solid var(--osc-edge);
+    outline: 1px solid var(--osc-rule);
+    outline-offset: -4px;
+    box-shadow: var(--osc-float);
+    font: inherit;
+    text-align: start;
+
+    &[open] {
+      display: flex;
+      flex-direction: column;
+    }
+    &::backdrop {
+      background: #151c2d8f;
+    }
+  }
+  .osc-dialog-header {
+    display: flex;
+    align-items: center;
+    flex: none;
+    gap: 12px;
+    border: 1px solid var(--osc-ink);
+    padding: 6px 8px 6px 16px;
+    background: var(--osc-shade);
+
+    & > h2 {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+      margin: 0;
+      font: inherit;
+      text-transform: uppercase;
+      overflow-wrap: anywhere;
+
+      /* Only the programmatic reading position. Keep rings on all controls. */
+      &:focus {
+        outline: none;
+      }
+    }
+    & > .osc-dialog-close {
+      flex: none;
+      margin-inline-start: auto;
+    }
+  }
+  .osc-dialog-body {
+    overflow: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: var(--osc-rule) var(--osc-panel);
+    padding: 18px 20px 20px;
+  }
+  @media (max-width: 65.625rem) {
+    .osc-dialog-body {
+      padding: 14px;
+    }
+  }
+  @media (max-width: 46.25rem) {
+    .osc-dialog-header {
+      padding: 3px 5px 3px 9px;
+      gap: 6px;
+      & > h2 {
+        gap: 7px;
+      }
+    }
+    .osc-dialog-body {
+      padding: 12px;
+    }
+  }
+  @media (max-width: 35rem) {
+    .osc-dialog-body {
+      padding: 8px;
+    }
+  }
+}

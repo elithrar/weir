@@ -76,9 +76,24 @@ export class EgressProxy extends WorkerEntrypoint {
     const timeoutMs = policy.timeout_ms || 1000;
     const t0 = performance.now();
     try {
+      // redirect: "manual" prevents SSRF bypasses where an allowed host 302-redirects to an internal IP.
       const resp = await fetch(new Request(request, { headers }), {
+        redirect: "manual",
         signal: AbortSignal.timeout(timeoutMs),
       });
+      if (resp.status >= 300 && resp.status < 400) {
+        console.warn(JSON.stringify({
+          event: "weir.egress.denied",
+          interceptor: interceptorId,
+          host: hostPort,
+          method,
+          reason: "redirect_blocked",
+        }));
+        return new Response(
+          JSON.stringify({ error: "egress_denied", reason: "HTTP redirects are disabled by egress policy" }),
+          { status: 403, headers: { "content-type": "application/json" } },
+        );
+      }
       console.log(JSON.stringify({
         event: "weir.egress.ok",
         interceptor: interceptorId,
@@ -160,13 +175,16 @@ export class TelemetryBinding extends WorkerEntrypoint {
  */
 export class CryptoBinding extends WorkerEntrypoint {
   async hmacSha256(keyRef, input) {
-    const { interceptorId, policy } = this.ctx.props;
+    const { interceptorId, policy, hostKeys } = this.ctx.props;
     const allowedKeys = policy?.keys || [];
     if (!allowedKeys.includes(keyRef)) {
       throw new Error(`crypto capability denied: key '${keyRef}' not declared for ${interceptorId}`);
     }
-    // Derive deterministic HMAC key from host-side key material (never exposed to isolate)
-    const rawKey = new TextEncoder().encode(`weir-host-key:${keyRef}`);
+    const secretMaterial = hostKeys?.[keyRef];
+    if (!secretMaterial) {
+      throw new Error(`crypto key '${keyRef}' is not provisioned on host (set WEIR_KEY_${keyRef.toUpperCase().replace(/[^A-Z0-9]/g, "_")})`);
+    }
+    const rawKey = new TextEncoder().encode(secretMaterial);
     const cryptoKey = await crypto.subtle.importKey(
       "raw",
       rawKey,
@@ -279,7 +297,7 @@ export default {
 }
 
 function loadDynamicWorker(env, ctx, step) {
-  const cacheKey = `${step.name}:${step.code_sha256}:${step.manifest_sha256}:${step.mode}`;
+  const cacheKey = `${step.name}:${step.code_sha256}:${step.manifest_sha256}:${step.mode}:${step.secrets_sha256 || ""}`;
   return env.LOADER.get(cacheKey, async () => {
     const caps = step.manifest?.capabilities || {};
     const httpCap = caps.http || { enabled: false };
@@ -289,7 +307,7 @@ function loadDynamicWorker(env, ctx, step) {
             interceptorId: step.name,
             policy: httpCap,
             mode: step.mode,
-            secrets: {},
+            secrets: step.host_secrets || {},
           },
         })
       : null;
@@ -309,6 +327,7 @@ function loadDynamicWorker(env, ctx, step) {
         props: {
           interceptorId: step.name,
           policy: caps.crypto,
+          hostKeys: step.host_keys || {},
         },
       });
     }
@@ -385,12 +404,21 @@ async function handleAuth(body, env, ctx) {
     upstream_auth_value: "",
   };
 
+  const safeAuthPayload = {
+    route: body.route,
+    upstream: body.upstream,
+    key_fingerprint: body.key_fingerprint,
+    authorization_header: body.authorization_header,
+    admission_token: body.admission_token,
+    baseline: body.baseline,
+  };
+
   for (const step of body.steps || []) {
     const t0 = performance.now();
     try {
       const stub = loadDynamicWorker(env, ctx, step);
       const ep = stub.getEntrypoint("WeirHookEntrypoint");
-      const res = await withTimeout(ep.runAuth(body), step.timeout_ms || 40);
+      const res = await withTimeout(ep.runAuth(safeAuthPayload), step.timeout_ms || 40);
       const elapsed = Number((performance.now() - t0).toFixed(3));
       const dec = res?.decision || "abstain";
       timings.push({ id: step.name, mode: step.mode, duration_ms: elapsed, outcome: dec, max_batch_ms: 0, error: "" });
@@ -586,7 +614,27 @@ async function handlePostStream(body, env, ctx) {
     })());
   }
 
+  let elapsedInlineBudget = 0;
+  const budgetMs = body.inline_budget_ms || 150;
+
   for (const step of body.inline_steps || []) {
+    if (elapsedInlineBudget >= budgetMs) {
+      const outcome = step.failure === "fail_closed" ? "budget_exceeded" : "fail_open";
+      timings.push({ id: step.name, mode: "inline", duration_ms: 0, outcome, max_batch_ms: 0, error: "inline_budget_ms exceeded" });
+      if (step.failure === "fail_closed") {
+        return Response.json({
+          aborted: true,
+          abort_status: 503,
+          abort_code: "inline_budget_exceeded",
+          abort_message: `Inline interceptor budget (${budgetMs}ms) exceeded`,
+          mutated: false,
+          events: [],
+          timings,
+        });
+      }
+      continue;
+    }
+
     const t0 = performance.now();
     try {
       const stub = loadDynamicWorker(env, ctx, step);
@@ -602,6 +650,7 @@ async function handlePostStream(body, env, ctx) {
         Math.max(step.timeout_ms || 20, 50),
       );
       const elapsed = Number((performance.now() - t0).toFixed(3));
+      elapsedInlineBudget += elapsed;
       const canMutate = Boolean(step.manifest?.capabilities?.mutate);
 
       if (res?.aborted && canMutate) {

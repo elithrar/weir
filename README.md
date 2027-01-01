@@ -1,4 +1,6 @@
-# weir
+<p align="center">
+  <img src="./assets/weir.svg" alt="weir" width="136" />
+</p>
 
 A local, self-hostable LLM gateway written in [Blood](https://github.com/anomalyco/blood) with dynamic interception hooks running in isolated [workerd](https://github.com/cloudflare/workerd) V8 isolates.
 
@@ -19,7 +21,7 @@ weir serve --config examples/02-inline-pii-redaction/weir.jsonc
 OPENAI_BASE_URL=http://127.0.0.1:8787/v1 codex
 ```
 
-See [`examples/`](./examples) for self-contained configs and interceptors.
+See [`examples/`](./examples) or [weir.questionable.services](https://weir.questionable.services) for docs and self-contained configs.
 
 ## License
 

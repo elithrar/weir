@@ -1,0 +1,15 @@
+/* Keep Latin last so ordinary spaces don't trigger the Greek subsets. */
+@import "@fontsource/fira-mono/greek-400.css";
+@import "@fontsource/fira-mono/greek-500.css";
+@import "@fontsource/fira-mono/extra-400.css";
+@import "@fontsource/fira-mono/extra-500.css";
+@import "@fontsource/fira-mono/latin-400.css";
+@import "@fontsource/fira-mono/latin-500.css";
+@import "./theme/tokens.css";
+@import "./theme/controls.css";
+@import "./theme/navigation.css";
+@import "./theme/overlays.css";
+@import "./theme/dialog.css";
+@import "./theme/waveform.css";
+@import "./theme/data.css";
+@import "./theme/accessibility.css";

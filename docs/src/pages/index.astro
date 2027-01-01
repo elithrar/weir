@@ -1,0 +1,707 @@
+---
+import DocsLayout from "../layouts/DocsLayout.astro";
+
+const weirConfigExample = `{
+  // Static boot config (restart required on change)
+  "server": {
+    "listen": "127.0.0.1:8787",
+    "workerd_addr": "127.0.0.1:18787",
+    "interceptors_dir": "./interceptors",
+    "trusted_proxy_headers": false,
+    "inline_budget_ms": 120
+  },
+  "workerd": {
+    "allow_private": true,
+    "deny_cidrs": ["169.254.0.0/16", "fe80::/10"],
+    "isolate_memory_mb": 64
+  },
+
+  // Hot-reloadable upstreams (zero-downtime atomic swap)
+  "upstreams": {
+    "openai": {
+      "base_url": "https://api.openai.com",
+      "protocol": "openai_responses",
+      "auth_mode": "passthrough"
+    },
+    "anthropic": {
+      "base_url": "https://api.anthropic.com",
+      "protocol": "anthropic_messages",
+      "auth_mode": "passthrough"
+    }
+  },
+  "model_routes": [
+    { "pattern": "gpt-*", "upstream": "openai" },
+    { "pattern": "claude-*", "upstream": "anthropic" }
+  ],
+
+  // Priority-ordered rules binding inline and tap interceptors
+  "rules": [
+    {
+      "id": "pii-inline-guard",
+      "priority": 10,
+      "match_on": { "all": true },
+      "pre": [
+        { "interceptor": "pii-redactor", "mode": "inline", "timeout_ms": 25, "failure": "fail_closed" }
+      ],
+      "post": [
+        {
+          "interceptor": "pii-redactor",
+          "mode": "inline",
+          "timeout_ms": 25,
+          "failure": "fail_closed",
+          "stream": { "coalesce_ms": 15, "holdback_bytes": 64 }
+        },
+        { "interceptor": "clef-olap-tap", "mode": "tap", "timeout_ms": 1500, "failure": "fail_open" }
+      ]
+    }
+  ]
+}`;
+
+const manifestExample = `// interceptors/pii-redactor/manifest.jsonc (network-blind inline hook)
+{
+  "name": "pii-redactor",
+  "entry": "index.js",
+  "stages": ["pre", "post"],
+  "capabilities": {
+    "telemetry": { "logs": true, "otel": true, "max_custom_metrics": 4 },
+    "mutate": true,
+    "http": { "enabled": false },   // globalOutbound: null (no fetch/connect)
+    "crypto": { "enabled": false }  // globalThis.crypto masked
+  }
+}
+
+// interceptors/clef-olap-tap/manifest.jsonc (tap-only scoped POST egress)
+{
+  "name": "clef-olap-tap",
+  "entry": "index.js",
+  "stages": ["post"],
+  "capabilities": {
+    "telemetry": { "logs": true, "otel": true },
+    "mutate": false,
+    "http": {
+      "enabled": true,
+      "allow_inline": false,        // weir check rejects wiring this inline
+      "allowed_methods": ["POST"],
+      "allowed_hosts": ["api.cloudflare.com", "clickhouse.internal:8443"],
+      "max_requests": 2,
+      "timeout_ms": 1200,
+      "credentials": {
+        "api.cloudflare.com": "secret:cf_workers_ai_token" // injected by EgressProxy
+      }
+    }
+  }
+}`;
+
+const inlineTsExample = `// interceptors/pii-redactor/index.ts — Inline pre + streaming post redactor (http: false)
+interface CanonicalEvent {
+  event_type: "text_delta" | "reasoning_delta" | "usage" | "done" | "passthrough";
+  delta: string;
+  raw_sse: string;
+  input_tokens: number;
+  output_tokens: number;
+}
+
+const RULES = [
+  { re: /\\b\\d{3}-\\d{2}-\\d{4}\\b/g, sub: "[REDACTED_SSN]" },
+  { re: /\\bsk-[A-Za-z0-9_-]{12,}\\b/g, sub: "[REDACTED_KEY]" },
+];
+
+function redact(input: string): { text: string; hits: number } {
+  let hits = 0;
+  let text = input;
+  for (const r of RULES) {
+    text = text.replace(r.re, () => ((hits += 1), r.sub));
+  }
+  return { text, hits };
+}
+
+export default {
+  async onPreInference(req: { input_text: string }, ctx: any) {
+    const { text, hits } = redact(req.input_text || "");
+    if (hits === 0) return ctx.pass();
+    await ctx.telemetry.metric("pii.redactions", hits, { stage: "pre" });
+    return ctx.mutate({ input_text: text });
+  },
+
+  async onPostStream(events: CanonicalEvent[], ctx: any) {
+    const holdbackBytes: number = ctx.holdbackBytes || 64;
+    let holdback = "";
+    let mutated = false;
+    const out: CanonicalEvent[] = [];
+
+    for (const ev of events) {
+      if (ev.event_type !== "text_delta") {
+        if (holdback && (ev.event_type === "done" || ev.event_type === "usage")) {
+          const r = redact(holdback);
+          if (r.text !== holdback) mutated = true;
+          out.push({ event_type: "text_delta", delta: r.text, raw_sse: "", input_tokens: 0, output_tokens: 0 });
+          holdback = "";
+        }
+        out.push(ev);
+        continue;
+      }
+
+      // Sliding tail window catches SSNs/API keys split across SSE chunks.
+      const buf = holdback + ev.delta;
+      const safeLen = Math.max(0, buf.length - holdbackBytes);
+      if (safeLen > 0) {
+        const r = redact(buf.slice(0, safeLen));
+        if (r.text !== buf.slice(0, safeLen)) mutated = true;
+        out.push({ event_type: "text_delta", delta: r.text, raw_sse: "", input_tokens: 0, output_tokens: 0 });
+      }
+      holdback = buf.slice(safeLen);
+    }
+
+    if (holdback) {
+      const r = redact(holdback);
+      if (r.text !== holdback) mutated = true;
+      out.push({ event_type: "text_delta", delta: r.text, raw_sse: "", input_tokens: 0, output_tokens: 0 });
+    }
+    return { mutated, aborted: false, events: out };
+  },
+};`;
+
+const tapTsExample = `// interceptors/clef-olap-tap/index.ts — Async tap via ctx.waitUntil() (0 ms TTFT impact)
+export default {
+  async onPostStream(events: Array<{ event_type: string; delta: string; input_tokens?: number; output_tokens?: number }>, ctx: any) {
+    const output = events.filter((e) => e.event_type === "text_delta").map((e) => e.delta).join("");
+    const usage = events.find((e) => e.output_tokens || e.input_tokens);
+
+    // 1. Classify asynchronously with Cloudflare Clef-flash (token injected by EgressProxy)
+    const clefResp = await fetch(
+      "https://api.cloudflare.com/client/v4/accounts/<ACCOUNT_ID>/ai/run/@cf/cloudflare/clef-flash",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          state: output,
+          questions: [
+            { id: "leaks_secret", type: "boolean", question: "Does the output leak credentials?" },
+            { id: "risk", type: "enum", options: ["low", "medium", "high"] },
+          ],
+        }),
+      },
+    );
+
+    // 2. Ship structured billing + classification row to ClickHouse OLAP
+    await fetch("http://clickhouse.internal:8443/?query=INSERT%20INTO%20llm_events%20FORMAT%20JSONEachRow", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        ts: new Date().toISOString(),
+        upstream: ctx.upstream,
+        model: ctx.model,
+        auth_source: ctx.principal?.auth_source, // "passthrough" | "managed" | "exchange"
+        input_tokens: usage?.input_tokens ?? 0,
+        output_tokens: usage?.output_tokens ?? 0,
+        clef: clefResp.ok ? await clefResp.json() : null,
+      }) + "\\n",
+    });
+
+    return { mutated: false, aborted: false, events };
+  },
+};`;
+
+const authTsExample = `// interceptors/audit-token-exchange/index.ts — Tri-state auth hook + host-side env.CRYPTO
+export default {
+  async onAuth(req: { admission_token: string; key_fingerprint: string; route: string; upstream: string }, ctx: any) {
+    // Abstain -> fall through to tier-2 key_fingerprints / verified JWT / default passthrough
+    if (!req.admission_token) return ctx.abstain();
+
+    // Explicit deny -> stops immediately with 401 (never falls back)
+    if (req.admission_token.startsWith("weir_revoked_")) {
+      return ctx.deny(401, "Admission token revoked");
+    }
+
+    // Secret HMAC key stays in Blood/host CryptoBinding — never enters the V8 isolate
+    const auditId = await ctx.crypto.tokenize("audit-hmac-v1", req.key_fingerprint || req.admission_token);
+    await ctx.telemetry.log("info", "auth exchanged", { audit_id: auditId, upstream: req.upstream });
+
+    return ctx.allow({
+      user: auditId,
+      groups: ["enterprise-prod"],
+      upstream_auth_header: "authorization",
+      upstream_auth_value: "Bearer " + "<exchanged-short-lived-token>",
+    });
+  },
+};`;
+
+const codexSnippet = `# Run Weir locally (pass-through keeps your existing OpenAI credentials)
+weir serve --config examples/02-inline-pii-redaction/weir.jsonc
+
+# Option 1: Per-session environment variable (OpenAI Responses API)
+OPENAI_BASE_URL=http://127.0.0.1:8787/v1 codex
+
+# Option 2: Persistent ~/.codex/config.toml
+# model_provider = "weir"
+# [model_providers.weir]
+# name = "Weir Local Gateway"
+# base_url = "http://127.0.0.1:8787/v1"
+# env_key = "OPENAI_API_KEY"
+# wire_api = "responses"
+
+# Cross-provider routing: send a Claude model name from Codex CLI -> translated to /v1/messages
+OPENAI_BASE_URL=http://127.0.0.1:8787/v1 codex --model claude-sonnet-4-6`;
+
+const claudeSnippet = `# Start Weir with Anthropic Messages pass-through
+weir serve --config examples/01-passthrough-codex-claude/weir.jsonc
+
+# Claude Code CLI — preserves x-api-key, OAuth tokens, anthropic-beta, and prompt caching
+ANTHROPIC_BASE_URL=http://127.0.0.1:8787 claude
+
+# Optional dual-header admission (x-weir-api-key is always stripped before upstream)
+ANTHROPIC_BASE_URL=http://127.0.0.1:8787 \\
+ANTHROPIC_CUSTOM_HEADERS="x-weir-api-key: weir_corp_token" \\
+claude`;
+
+const opencodeSnippet = `// opencode.json — point OpenCode at Weir for OpenAI Responses or multi-provider routing
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "weir": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Weir Local Gateway",
+      "options": {
+        "baseURL": "http://127.0.0.1:8787/v1",
+        "headers": {
+          // Optional gateway admission header (stripped before upstream; never leaked)
+          "x-weir-api-key": "{env:WEIR_API_KEY}"
+        }
+      },
+      "models": {
+        "gpt-5": { "name": "GPT-5 (via Weir)" },
+        "claude-sonnet-4-6": { "name": "Claude Sonnet 4.6 (via Weir)" },
+        "bedrock/anthropic.claude-3-7": { "name": "Bedrock Claude (via Weir)" }
+      }
+    }
+  }
+}`;
+---
+
+<DocsLayout>
+  <header class="osc-hero">
+    <p class="osc-kicker">a self-hosted LLM gateway with dynamic code execution</p>
+    <h1>How Weir works</h1>
+    <p class="osc-lead">
+      <strong>Weir</strong> is a local, self-hostable LLM gateway written in <strong>Blood</strong>
+      that runs hot-reloadable JavaScript/TypeScript interceptors inside isolated
+      <strong>workerd</strong> V8 isolates via <code>WorkerLoader</code>. Point Codex CLI, Claude
+      Code, or OpenCode at it with your existing credentials—then layer inline redaction, auth
+      exchange, or async OLAP/classifier taps without rebuilding the proxy.
+    </p>
+  </header>
+
+  <!-- 1. REQUEST FLOW -->
+  <section class="osc-section" id="flow">
+    <div class="osc-section-head">
+      <h2>1. Request Lifecycle &amp; Signal Path</h2>
+      <span class="osc-ch-tag">CH1 · DATA PLANE</span>
+    </div>
+    <p>
+      Blood owns ingress, TLS (AWS-LC), credential pass-through, JSONC rule matching, and OpenTelemetry
+      histograms. When a request matches one or more rules, Blood makes <strong>one</strong> local IPC
+      hop per stage to its supervised <code>workerd</code> Dispatcher, which chains
+      <strong>inline</strong> isolates synchronously and forks <strong>tap</strong> isolates
+      out-of-band via <code>ctx.waitUntil()</code>.
+    </p>
+
+    <div class="osc-display">
+      <div class="osc-display-bar">
+        <span>TRACE // REQUEST &amp; STREAMING PIPELINE</span>
+        <span>INLINE BUDGETED · TAPS 0 MS TTFT</span>
+      </div>
+      <svg class="osc-flow-svg" viewBox="0 0 880 320" role="img" aria-label="Weir request processing flow chart showing clients, Blood core, workerd inline and tap isolates, upstream providers, and OTel metrics">
+        <defs>
+          <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#ffffff" />
+          </marker>
+          <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#69CCFF" />
+          </marker>
+          <marker id="arrow-orange" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#FF751F" />
+          </marker>
+        </defs>
+
+        <!-- Subtle oscilloscope graticule -->
+        <g stroke="#ffffff" stroke-opacity="0.1" stroke-width="1">
+          <line x1="0" y1="80" x2="880" y2="80" />
+          <line x1="0" y1="160" x2="880" y2="160" />
+          <line x1="0" y1="240" x2="880" y2="240" />
+          <line x1="220" y1="0" x2="220" y2="320" />
+          <line x1="440" y1="0" x2="440" y2="320" />
+          <line x1="660" y1="0" x2="660" y2="320" />
+        </g>
+
+        <!-- Node 1: Clients -->
+        <rect x="14" y="26" width="150" height="96" fill="#0d2e9b" stroke="#ffffff" stroke-width="1.5" />
+        <text x="26" y="48" fill="#69CCFF" font-size="11" font-family="Fira Mono, monospace">CLIENTS</text>
+        <text x="26" y="69" fill="#ffffff" font-size="11" font-family="Fira Mono, monospace">Codex CLI</text>
+        <text x="26" y="87" fill="#ffffff" font-size="11" font-family="Fira Mono, monospace">Claude Code</text>
+        <text x="26" y="105" fill="#ffffff" font-size="11" font-family="Fira Mono, monospace">OpenCode / TUI</text>
+
+        <!-- Node 2: Blood Core -->
+        <rect x="206" y="18" width="224" height="114" fill="#0a247a" stroke="#ffffff" stroke-width="1.5" />
+        <text x="218" y="39" fill="#69CCFF" font-size="11" font-family="Fira Mono, monospace">BLOOD CORE (NATIVE)</text>
+        <text x="218" y="59" fill="#ffffff" font-size="11" font-family="Fira Mono, monospace">1. Dual-Header Auth</text>
+        <text x="218" y="77" fill="#c3d6ff" font-size="10" font-family="Fira Mono, monospace">   x-weir-api-key stripped</text>
+        <text x="218" y="96" fill="#ffffff" font-size="11" font-family="Fira Mono, monospace">2. JSONC Rule Matcher</text>
+        <text x="218" y="115" fill="#ffffff" font-size="11" font-family="Fira Mono, monospace">3. Zero-Loss / IR Codec</text>
+
+        <!-- Node 3: Upstreams -->
+        <rect x="476" y="26" width="174" height="96" fill="#0d2e9b" stroke="#ffffff" stroke-width="1.5" />
+        <text x="488" y="48" fill="#69CCFF" font-size="11" font-family="Fira Mono, monospace">UPSTREAM PROVIDERS</text>
+        <text x="488" y="68" fill="#ffffff" font-size="11" font-family="Fira Mono, monospace">OpenAI · Anthropic</text>
+        <text x="488" y="86" fill="#ffffff" font-size="11" font-family="Fira Mono, monospace">Gemini · Vertex</text>
+        <text x="488" y="104" fill="#ffffff" font-size="11" font-family="Fira Mono, monospace">Bedrock · OpenCode</text>
+
+        <!-- Node 4: OTel / Metrics -->
+        <rect x="694" y="26" width="172" height="96" fill="#0a247a" stroke="#69CCFF" stroke-width="1.5" />
+        <text x="706" y="48" fill="#69CCFF" font-size="11" font-family="Fira Mono, monospace">BUILT-IN OTEL</text>
+        <text x="706" y="69" fill="#ffffff" font-size="10.5" font-family="Fira Mono, monospace">inline_ttft_overhead</text>
+        <text x="706" y="87" fill="#ffffff" font-size="10.5" font-family="Fira Mono, monospace">chunk_overhead_ms</text>
+        <text x="706" y="105" fill="#ffffff" font-size="10.5" font-family="Fira Mono, monospace">{"tokens{auth_source}"}</text>
+
+        <!-- Node 5: workerd Dispatcher & Dynamic Isolates -->
+        <rect x="206" y="182" width="444" height="120" fill="#061442" stroke="#FF751F" stroke-width="1.5" />
+        <text x="218" y="203" fill="#FF751F" font-size="11" font-family="Fira Mono, monospace">LOCAL WORKERD DAEMON (WorkerLoader)</text>
+
+        <!-- Inline sub-box -->
+        <rect x="220" y="216" width="200" height="72" fill="#0d2e9b" stroke="#ffdf72" stroke-width="1" />
+        <text x="230" y="235" fill="#ffdf72" font-size="10.5" font-family="Fira Mono, monospace">INLINE (BLOCKING)</text>
+        <text x="230" y="253" fill="#ffffff" font-size="10" font-family="Fira Mono, monospace">auth · pre · post (64B win)</text>
+        <text x="230" y="271" fill="#c3d6ff" font-size="10" font-family="Fira Mono, monospace">fail_closed|open · budget</text>
+
+        <!-- Tap sub-box -->
+        <rect x="436" y="216" width="200" height="72" fill="#0d2e9b" stroke="#a2eed1" stroke-width="1" />
+        <text x="446" y="235" fill="#a2eed1" font-size="10.5" font-family="Fira Mono, monospace">TAP (ctx.waitUntil)</text>
+        <text x="446" y="253" fill="#ffffff" font-size="10" font-family="Fira Mono, monospace">0 ms TTFT · read-only</text>
+        <text x="446" y="271" fill="#c3d6ff" font-size="10" font-family="Fira Mono, monospace">EgressProxy → Clef / OLAP</text>
+
+        <!-- Node 6: External Services -->
+        <rect x="694" y="204" width="172" height="84" fill="#0a247a" stroke="#a2eed1" stroke-width="1.5" />
+        <text x="706" y="226" fill="#a2eed1" font-size="11" font-family="Fira Mono, monospace">SCOPED EGRESS</text>
+        <text x="706" y="246" fill="#ffffff" font-size="10.5" font-family="Fira Mono, monospace">Cloudflare Clef</text>
+        <text x="706" y="264" fill="#ffffff" font-size="10.5" font-family="Fira Mono, monospace">ClickHouse / OLAP</text>
+        <text x="706" y="280" fill="#c3d6ff" font-size="9.5" font-family="Fira Mono, monospace">redirect:manual + secrets</text>
+
+        <!-- Arrows -->
+        <line x1="164" y1="74" x2="202" y2="74" stroke="#ffffff" stroke-width="1.5" marker-end="url(#arrow)" />
+        <line x1="430" y1="74" x2="472" y2="74" stroke="#ffffff" stroke-width="1.5" marker-end="url(#arrow)" />
+        <line x1="650" y1="74" x2="690" y2="74" stroke="#69CCFF" stroke-width="1.5" marker-end="url(#arrow-cyan)" />
+
+        <!-- Bidirectional Blood <-> workerd IPC -->
+        <line x1="296" y1="132" x2="296" y2="178" stroke="#FF751F" stroke-width="1.5" marker-end="url(#arrow-orange)" />
+        <line x1="340" y1="182" x2="340" y2="136" stroke="#FF751F" stroke-width="1.5" marker-end="url(#arrow-orange)" />
+        <text x="352" y="162" fill="#FF751F" font-size="10" font-family="Fira Mono, monospace">1 IPC hop / stage</text>
+
+        <!-- Tap -> External Services -->
+        <line x1="636" y1="252" x2="690" y2="252" stroke="#a2eed1" stroke-width="1.5" marker-end="url(#arrow-cyan)" />
+      </svg>
+    </div>
+
+    <div class="osc-grid">
+      <div class="osc-card">
+        <p class="osc-card-title">Zero-Loss Pass-Through</p>
+        <p>
+          Same-protocol traffic (Codex → OpenAI, Claude → Anthropic) passes raw JSON and SSE frames
+          untouched unless an inline hook returns <code>mutate</code>. Prompt caching and beta
+          headers stay intact.
+        </p>
+      </div>
+      <div class="osc-card">
+        <p class="osc-card-title">Dual-Header Anti-Leak</p>
+        <p>
+          Gateway admission tokens in <code>x-weir-api-key</code> are stripped before upstream
+          dispatch. On <code>managed</code> routes, caller <code>Authorization</code> headers are
+          never forwarded upstream.
+        </p>
+      </div>
+      <div class="osc-card">
+        <p class="osc-card-title">Auto-Supervised workerd</p>
+        <p>
+          <code>weir serve</code> generates a PID-scoped <code>workerd.capnp</code> and supervises
+          the local <code>workerd</code> daemon automatically—or use <code>--workerd-external</code>
+          for sidecar pods.
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 2. DYNAMIC CODE EXECUTION -->
+  <section class="osc-section" id="dynamic-code">
+    <div class="osc-section-head">
+      <h2>2. How Dynamic Code &amp; Isolation Work</h2>
+      <span class="osc-ch-tag">CH2 · WORKERLOADER</span>
+    </div>
+    <p>
+      Every interceptor lives in <code>interceptors/&lt;name&gt;/</code> as a JS/TS module paired with
+      a JSONC capability manifest. Blood hashes <code>(code, manifest, secrets)</code> and passes the
+      key to <code>env.LOADER.get(cacheKey, loaderFn)</code> inside <code>workerd</code>. Saving an
+      edit warms a fresh V8 isolate in ~1–5 ms while in-flight SSE streams drain on the previous
+      generation.
+    </p>
+
+    <div class="osc-table-wrap">
+      <table class="isolate">
+        <thead>
+          <tr>
+            <th>Capability</th>
+            <th>Default</th>
+            <th>Enforcement at Host Boundary</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>telemetry</code></td>
+            <td><code>logs: true, otel: false</code></td>
+            <td>Scoped <code>TelemetryBinding</code> RPC stub with bounded custom metric count. Zero network access.</td>
+          </tr>
+          <tr>
+            <td><code>mutate</code></td>
+            <td><code>false</code></td>
+            <td>Dispatcher drops mutations/aborts from scripts lacking <code>mutate: true</code>.</td>
+          </tr>
+          <tr>
+            <td><code>http</code></td>
+            <td><code>enabled: false</code></td>
+            <td>
+              <code>globalOutbound: null</code> when off. When enabled, routes every <code>fetch()</code> through
+              <code>EgressProxy</code>: enforces <code>allowed_hosts</code>, <code>allowed_methods</code>,
+              <code>allow_inline</code>, <code>redirect: "manual"</code> (blocks SSRF redirects), and host-side secret injection.
+            </td>
+          </tr>
+          <tr>
+            <td><code>crypto</code></td>
+            <td><code>enabled: false</code></td>
+            <td>
+              Split explicitly: <code>webcrypto_keyless: true</code> unmasks keyless WebCrypto in-isolate;
+              all keyed HMAC/tokenization runs host-side in <code>CryptoBinding</code> (<code>env.CRYPTO</code>)
+              so secret keys never cross into V8.
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 3. CONFIGURATION -->
+  <section class="osc-section" id="config">
+    <div class="osc-section-head">
+      <h2>3. Configuring Weir (<code>weir.jsonc</code>)</h2>
+      <span class="osc-ch-tag">CH3 · JSONC</span>
+    </div>
+    <p>
+      Process/sandbox invariants (<code>server.listen</code>, <code>workerd.*</code> CIDR denies,
+      <code>telemetry.*</code>) are static boot settings. Routes, upstreams, auth fingerprints,
+      rules, and interceptor scripts hot-reload atomically—validated by the same checks as
+      <code>weir check</code> before swapping.
+    </p>
+
+    <details class="osc-disclosure" open>
+      <summary>
+        <span class="osc-summary-left">
+          <span class="osc-chevron">▸</span>
+          <strong>weir.jsonc</strong> — Pass-through upstreams + inline PII + async tap rules
+        </span>
+        <span class="osc-summary-meta">
+          <span class="osc-badge">JSONC</span>
+        </span>
+      </summary>
+      <div class="osc-disclosure-body">
+        <p class="osc-disclosure-note">
+          Validate offline in CI with <code>weir check --config weir.jsonc</code>. Invalid hot-reloads
+          keep the previous config active and increment <code>weir_config_reload_errors_total</code>.
+        </p>
+        <pre><code>{weirConfigExample}</code></pre>
+      </div>
+    </details>
+
+    <details class="osc-disclosure">
+      <summary>
+        <span class="osc-summary-left">
+          <span class="osc-chevron">▸</span>
+          <strong>manifest.jsonc</strong> — Comparing network-blind inline vs. scoped tap capabilities
+        </span>
+        <span class="osc-summary-meta">
+          <span class="osc-badge osc-badge--inline">INLINE</span>
+          <span class="osc-badge osc-badge--tap">TAP</span>
+        </span>
+      </summary>
+      <div class="osc-disclosure-body">
+        <p class="osc-disclosure-note">
+          <code>weir check</code> cross-validates every rule against its manifest—refusing to start if
+          a script with <code>http.allow_inline: false</code> is wired into an inline stage.
+        </p>
+        <pre><code>{manifestExample}</code></pre>
+      </div>
+    </details>
+  </section>
+
+  <!-- 4. WRITING INTERCEPTORS -->
+  <section class="osc-section" id="interceptors">
+    <div class="osc-section-head">
+      <h2>4. Writing Interceptors (TypeScript)</h2>
+      <span class="osc-ch-tag">CH4 · INLINE &amp; TAP</span>
+    </div>
+    <p>
+      Interceptors operate on Weir's normalized <code>CanonicalRequest</code> and
+      <code>CanonicalEvent</code> stream—so one redactor or classifier works identically across
+      OpenAI Responses, Anthropic Messages, Gemini, Bedrock, and OpenCode.
+    </p>
+
+    <details class="osc-disclosure">
+      <summary>
+        <span class="osc-summary-left">
+          <span class="osc-chevron">▸</span>
+          <strong>pii-redactor.ts</strong> — Inline pre + streaming post redactor (64-byte lookahead)
+        </span>
+        <span class="osc-summary-meta">
+          <span class="osc-badge osc-badge--inline">INLINE</span>
+          <span class="osc-badge">http: false</span>
+        </span>
+      </summary>
+      <div class="osc-disclosure-body">
+        <p class="osc-disclosure-note">
+          Runs synchronously with <code>globalOutbound: null</code>. Retains a 64-byte tail window so
+          SSNs or API keys split across SSE chunks (e.g. <code>"123-"</code> + <code>"45-6789"</code>)
+          are redacted before reaching the caller.
+        </p>
+        <pre><code>{inlineTsExample}</code></pre>
+      </div>
+    </details>
+
+    <details class="osc-disclosure">
+      <summary>
+        <span class="osc-summary-left">
+          <span class="osc-chevron">▸</span>
+          <strong>clef-olap-tap.ts</strong> — Async tap calling Cloudflare Clef-flash &amp; ClickHouse
+        </span>
+        <span class="osc-summary-meta">
+          <span class="osc-badge osc-badge--tap">TAP · 0 MS TTFT</span>
+          <span class="osc-badge">POST ONLY</span>
+        </span>
+      </summary>
+      <div class="osc-disclosure-body">
+        <p class="osc-disclosure-note">
+          Executes out-of-band via <code>ctx.waitUntil()</code>. <code>EgressProxy</code> injects
+          <code>secret:cf_workers_ai_token</code> and blocks any host or HTTP method not in the manifest.
+        </p>
+        <pre><code>{tapTsExample}</code></pre>
+      </div>
+    </details>
+
+    <details class="osc-disclosure">
+      <summary>
+        <span class="osc-summary-left">
+          <span class="osc-chevron">▸</span>
+          <strong>audit-token-exchange.ts</strong> — Tri-state auth hook with host-managed HMAC
+        </span>
+        <span class="osc-summary-meta">
+          <span class="osc-badge osc-badge--auth">AUTH</span>
+          <span class="osc-badge">env.CRYPTO</span>
+        </span>
+      </summary>
+      <div class="osc-disclosure-body">
+        <p class="osc-disclosure-note">
+          Returns <code>ctx.allow()</code>, <code>ctx.deny()</code> (hard 401/403, never falls back),
+          or <code>ctx.abstain()</code> (falls through to key fingerprints / verified JWT / pass-through).
+        </p>
+        <pre><code>{authTsExample}</code></pre>
+      </div>
+    </details>
+  </section>
+
+  <!-- 5. POINTING CLIENTS AT WEIR -->
+  <section class="osc-section" id="clients">
+    <div class="osc-section-head">
+      <h2>5. Pointing Codex, Claude &amp; OpenCode at Weir</h2>
+      <span class="osc-ch-tag">CH5 · CLIENTS</span>
+    </div>
+    <p>
+      Start Weir locally with <code>weir serve --config ./weir.jsonc</code>, then point your client
+      base URL at <code>http://127.0.0.1:8787</code>. Your existing upstream API keys keep working
+      out of the box.
+    </p>
+
+    <div class="osc-tabs-wrap" data-osc-tabs>
+      <div class="osc-tablist" role="tablist" aria-label="Client configuration">
+        <button class="osc-tab" role="tab" id="tab-codex" aria-controls="panel-codex" aria-selected="true" tabindex="0">
+          Codex CLI
+        </button>
+        <button class="osc-tab" role="tab" id="tab-claude" aria-controls="panel-claude" aria-selected="false" tabindex="-1">
+          Claude Code / Desktop
+        </button>
+        <button class="osc-tab" role="tab" id="tab-opencode" aria-controls="panel-opencode" aria-selected="false" tabindex="-1">
+          OpenCode
+        </button>
+      </div>
+
+      <div class="osc-tabpanel" role="tabpanel" id="panel-codex" aria-labelledby="tab-codex">
+        <p>Speaks <code>/v1/responses</code> natively; route to Anthropic, Gemini, or Bedrock transparently via <code>model_routes</code>.</p>
+        <pre><code>{codexSnippet}</code></pre>
+      </div>
+
+      <div class="osc-tabpanel" role="tabpanel" id="panel-claude" aria-labelledby="tab-claude" hidden>
+        <p>Zero-loss <code>/v1/messages</code> pass-through preserving <code>anthropic-beta</code>, prompt caching, and upstream 401 flows.</p>
+        <pre><code>{claudeSnippet}</code></pre>
+      </div>
+
+      <div class="osc-tabpanel" role="tabpanel" id="panel-opencode" aria-labelledby="tab-opencode" hidden>
+        <p>Configure Weir once as an OpenAI-compatible provider in <code>opencode.json</code> with optional dual-header admission.</p>
+        <pre><code>{opencodeSnippet}</code></pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- 6. BUILT-IN OTEL LATENCY VISIBILITY -->
+  <section class="osc-section" id="metrics">
+    <div class="osc-section-head">
+      <h2>6. Built-In OTel Latency Visibility (<code>/metrics</code>)</h2>
+      <span class="osc-ch-tag">CH6 · TELEMETRY</span>
+    </div>
+    <p>
+      Every interceptor invocation is wrapped automatically in Blood—so inline hooks cannot hide the
+      latency they add to Time-To-First-Token or token streaming.
+    </p>
+
+    <div class="osc-table-wrap">
+      <table class="isolate">
+        <thead>
+          <tr>
+            <th>Metric</th>
+            <th>Labels</th>
+            <th>What It Measures</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>weir_interceptor_inline_ttft_overhead_ms</code></td>
+            <td><code>upstream</code>, <code>model</code></td>
+            <td>Total inline latency tax added before first token reaches caller</td>
+          </tr>
+          <tr>
+            <td><code>weir_interceptor_chunk_overhead_ms</code></td>
+            <td><code>interceptor</code>, <code>upstream</code></td>
+            <td>Per-batch streaming latency added during token delivery</td>
+          </tr>
+          <tr>
+            <td><code>weir_interceptor_duration_ms</code></td>
+            <td><code>interceptor</code>, <code>stage</code>, <code>mode</code>, <code>outcome</code></td>
+            <td>End-to-end isolate execution time per hook</td>
+          </tr>
+          <tr>
+            <td><code>weir_interceptor_ipc_overhead_ms</code></td>
+            <td><code>stage</code></td>
+            <td>Blood ↔ <code>workerd</code> local IPC framing &amp; round-trip cost</td>
+          </tr>
+          <tr>
+            <td><code>weir_upstream_tokens_total</code></td>
+            <td><code>upstream</code>, <code>model</code>, <code>token_type</code>, <code>auth_source</code></td>
+            <td>Token accounting split by <code>passthrough</code>, <code>managed</code>, and <code>exchange</code></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+</DocsLayout>

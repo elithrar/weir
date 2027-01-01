@@ -93,34 +93,49 @@ test "auth dual-header anti-leak and 3-tier attribution precedence" {
     let creds = weir.auth.IncomingCredentials {
         authorization_header: "Bearer ${raw_key}",
     }
-    let p = weir.auth.resolve_baseline_principal(creds, cfg, "passthrough")
-    assert p.user == "matt"
-    assert p.groups.contains("engineering")
-    assert p.auth_source == "passthrough"
+    provide { std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live } {
+        let p = weir.auth.resolve_baseline_principal(creds, cfg, "passthrough")
+        assert p.user == "matt"
+        assert p.groups.contains("engineering")
+        assert p.auth_source == "passthrough"
 
-    // Tier-1 tri-state auth hook: abstain keeps baseline, reject returns None, allow overrides
-    let abstained = weir.auth.apply_auth_hook(p, weir.auth.AuthHookOutcome { decision: "abstain" })
-    assert abstained.is_some()
+        // Tier-1 tri-state auth hook: abstain keeps baseline, reject returns None, allow overrides
+        let abstained = weir.auth.apply_auth_hook(p, weir.auth.AuthHookOutcome { decision: "abstain" })
+        assert abstained.is_some()
 
-    let rejected = weir.auth.apply_auth_hook(p, weir.auth.AuthHookOutcome { decision: "reject", status: 401 })
-    assert rejected.is_none()
+        let rejected = weir.auth.apply_auth_hook(p, weir.auth.AuthHookOutcome { decision: "reject", status: 401 })
+        assert rejected.is_none()
 
-    let allowed = weir.auth.apply_auth_hook(p, weir.auth.AuthHookOutcome {
-        decision: "allow",
-        user: "exchanged-user",
-        groups: ["enterprise-prod"],
-        upstream_auth_value: "Bearer upstream-exchanged-token",
-    })
-    let .Some(ap) = allowed else { assert false; return }
-    assert ap.user == "exchanged-user"
-    assert ap.auth_source == "exchange"
+        let allowed = weir.auth.apply_auth_hook(p, weir.auth.AuthHookOutcome {
+            decision: "allow",
+            user: "exchanged-user",
+            groups: ["enterprise-prod"],
+            upstream_auth_value: "Bearer upstream-exchanged-token",
+        })
+        let .Some(ap) = allowed else { assert false; return }
+        assert ap.user == "exchanged-user"
+        assert ap.auth_source == "exchange"
 
-    // Anti-leak invariant: x-weir-api-key MUST NOT be forwarded upstream on passthrough or managed!
-    let passthrough_up = weir.config.UpstreamConfig { protocol: "openai_responses", auth_mode: "passthrough" }
-    let adm_only_creds = weir.auth.IncomingCredentials { admission_token: "weir-secret-admission-key" }
-    provide { std.sys.Host } {
+        // Anti-leak invariant: x-weir-api-key MUST NOT be forwarded upstream on passthrough or managed!
+        let passthrough_up = weir.config.UpstreamConfig { protocol: "openai_responses", auth_mode: "passthrough" }
+        let adm_only_creds = weir.auth.IncomingCredentials { admission_token: "weir-secret-admission-key" }
         let resolved = weir.auth.resolve_upstream_auth(passthrough_up, adm_only_creds, .None)
         assert resolved.header_value.is_empty()
+    }
+}
+
+test "jwt verification rejects forged unsigned tokens" {
+    // Forged unsigned JWT claiming iss=https://accounts.example.com and groups=["admin"]
+    let forged = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJodHRwczovL2FjY291bnRzLmV4YW1wbGUuY29tIiwiYXVkIjoid2VpciIsInN1YiI6ImF0dGFja2VyIiwiZ3JvdXBzIjpbImFkbWluIl0sImV4cCI6OTk5OTk5OTk5OX0.forged_invalid_signature"
+    let issuer = weir.config.JwtIssuerConfig {
+        issuer: "https://accounts.example.com",
+        algorithm: "HS256",
+        key_ref: "env:WEIR_TEST_NONEXISTENT_JWT_SECRET",
+        audience: "weir",
+    }
+    provide { std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live } {
+        let res = weir.auth.resolve_jwt_principal(forged, [issuer])
+        assert res.is_none()
     }
 }
 
