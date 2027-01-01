@@ -77,6 +77,12 @@ pub fn resolve_upstream(
     }
 
     // 3. Path-based protocol default
+    if (path.starts_with("/v1beta/") || path.starts_with("/upload/v1beta/")) && cfg.upstreams.contains("gemini") {
+        return .Some(RouteTarget {
+            upstream_name: "gemini",
+            effective_model: model.clone(),
+        })
+    }
     if path.starts_with("/v1/messages") && cfg.upstreams.contains("anthropic") {
         return .Some(RouteTarget {
             upstream_name: "anthropic",

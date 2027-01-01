@@ -14,6 +14,8 @@ pub struct ServerConfig {
     pub interceptors_dir: str = "./interceptors"
     pub trusted_proxy_headers: bool = false
     pub inline_budget_ms: u64 = 150
+    pub max_body_mb: u64 = 32
+    pub media_ipc_max_field_bytes: u64 = 4096
 }
 
 /// Static boot-time workerd sandbox and supervision settings.
@@ -204,6 +206,7 @@ pub fn static_config_changed(old_cfg: WeirConfig, new_cfg: WeirConfig) -> bool {
         || old_cfg.server.admin_socket != new_cfg.server.admin_socket
         || old_cfg.server.interceptors_dir != new_cfg.server.interceptors_dir
         || old_cfg.server.trusted_proxy_headers != new_cfg.server.trusted_proxy_headers
+        || old_cfg.server.max_body_mb != new_cfg.server.max_body_mb
         || old_cfg.workerd != new_cfg.workerd
         || old_cfg.telemetry != new_cfg.telemetry
 }
@@ -215,6 +218,9 @@ pub fn validate(cfg: WeirConfig, manifests: Map<str, InterceptorManifest>) -> Ve
     if cfg.upstreams.len() == 0 {
         errors.push("config: at least one upstream must be configured")
     }
+    if cfg.server.max_body_mb == 0 || cfg.server.max_body_mb > 512 {
+        errors.push("server.max_body_mb (${cfg.server.max_body_mb}) must be between 1 and 512 MiB")
+    }
     if cfg.workerd.isolate_memory_mb > 3584 {
         errors.push("workerd.isolate_memory_mb (${cfg.workerd.isolate_memory_mb}) exceeds workerd maximum of 3584 MiB")
     }
@@ -223,9 +229,28 @@ pub fn validate(cfg: WeirConfig, manifests: Map<str, InterceptorManifest>) -> Ve
     let mk = manifests.keys_view()
     for mname in mk {
         if manifests.get_view(mname) is .Some(m) {
+            if m.entry.is_empty() || m.entry.starts_with("/") || m.entry.contains("..") {
+                errors.push("interceptor '${mname}': manifest.entry '${m.entry}' must be a relative path inside the interceptor directory")
+            }
             if m.capabilities.http.enabled && m.capabilities.http.allowed_hosts.len() == 0 {
                 errors.push("interceptor '${mname}': capabilities.http.enabled=true requires non-empty allowed_hosts")
             }
+        }
+    }
+
+    // Validate configured JWT issuers
+    for iss in cfg.auth.jwt_issuers {
+        if iss.issuer.is_empty() {
+            errors.push("auth.jwt_issuers: issuer URL must not be empty")
+        }
+        if iss.key_ref.is_empty() {
+            errors.push("auth.jwt_issuers ('${iss.issuer}'): key_ref must be set (e.g. env:WEIR_JWT_KEY or file:/path)")
+        }
+        if iss.algorithm != "HS256"
+            && iss.algorithm != "HS384"
+            && iss.algorithm != "HS512"
+            && iss.algorithm != "EdDSA" {
+            errors.push("auth.jwt_issuers ('${iss.issuer}'): unsupported algorithm '${iss.algorithm}' (expected HS256|HS384|HS512|EdDSA)")
         }
     }
 
@@ -319,6 +344,9 @@ pub fn load_interceptors_dir(dir: str) -> Map<str, LoadedInterceptor> needs { st
             if std.sys.Fs.exists(manifest_path)? {
                 let m_text = std.sys.Fs.read_text(manifest_path)?
                 let manifest = parse_manifest(m_text)?
+                if manifest.entry.is_empty() || manifest.entry.starts_with("/") || manifest.entry.contains("..") {
+                    fail ConfigError { message: "interceptor '${manifest.name}': invalid manifest.entry '${manifest.entry}'" }
+                }
                 let entry_path = std.path.join(sub, manifest.entry)
                 if !std.sys.Fs.exists(entry_path)? {
                     fail ConfigError { message: "interceptor '${manifest.name}': missing entry file '${entry_path}'" }

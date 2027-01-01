@@ -14,10 +14,12 @@
   "auth": {
     "admission_header": "x-weir-api-key",
     "default_groups": ["default"],
-    // Stateless OIDC / JWKS / SPIFFE issuer matching (keep config minimal)
+    // Cryptographically verified JWT issuer (HS256/HS384/HS512/EdDSA via AWS-LC)
     "jwt_issuers": [
       {
         "issuer": "https://accounts.example.com",
+        "algorithm": "HS256",
+        "key_ref": "env:WEIR_JWT_KEY",
         "audience": "weir-gateway",
         "groups_claim": "groups",
         "user_claim": "sub",

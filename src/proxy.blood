@@ -174,9 +174,27 @@ pub fn handle_request(
     }
 
     let cfg = state.config
-    let body_str = std.text.from_utf8_slice(req.body_bytes()) catch {
-        std.Malformed { .. } => return json_error(400, "invalid_body", "Request body must be valid UTF-8")
+    let query_str = std.text.from_utf8_slice(req.query()) catch {
+        std.Malformed { .. } => ""
     }
+    let req_ct = req.header("content-type") ?? ""
+    let raw_slice = req.body_bytes()
+    let raw_non_empty = raw_slice.len() > 0
+    let body_utf8_opt: Option<str> = if raw_non_empty && is_binary_or_multipart_ct(req_ct) {
+        .None
+    } else {
+        try {
+            .Some(std.text.from_utf8_slice(raw_slice)?)
+        } catch {
+            std.Malformed { .. } => .None
+        }
+    }
+    let is_binary_req = raw_non_empty && body_utf8_opt.is_none()
+    let body_str = match body_utf8_opt {
+        .Some(s) => s
+        .None => ""
+    }
+
     let ingress_proto = detect_ingress_protocol(path_str)
     let raw_proj = weir.ir.project_request(path_str, "", ingress_proto, body_str)
 
@@ -275,24 +293,36 @@ pub fn handle_request(
         }
     }
 
-    // Stage 2: Pre-inference interceptors (inline + tap)
+    // Stage 2: Pre-inference interceptors (inline + tap) with media-safe IPC sanitization
     let effective_body = body_str.clone()
+    let media_ipc_sanitized: bool = false
     let canon_req = weir.ir.CanonicalRequest {
         route: path_str.clone(),
         upstream: target.upstream_name.clone(),
         protocol: up.protocol.clone(),
         model: target.effective_model.clone(),
-        stream: raw_proj.stream,
+        stream: raw_proj.stream || query_str.contains("alt=sse"),
         input_text: raw_proj.input_text.clone(),
         raw_body: body_str.clone(),
     }
 
-    if chain.pre_inline.len() > 0 || chain.pre_tap.len() > 0 {
+    if !is_binary_req && (chain.pre_inline.len() > 0 || chain.pre_tap.len() > 0) {
         let w_inline = weir.workerd.resolve_wire_steps(chain.pre_inline, state.interceptors)
         let w_tap = weir.workerd.resolve_wire_steps(chain.pre_tap, state.interceptors)
         if w_inline.len() > 0 || w_tap.len() > 0 {
+            let (sanitized_raw, omitted) = weir.ir.sanitize_media_for_ipc(effective_body, cfg.server.media_ipc_max_field_bytes)
+            media_ipc_sanitized = omitted
+            let ipc_canon = weir.ir.CanonicalRequest {
+                route: canon_req.route.clone(),
+                upstream: canon_req.upstream.clone(),
+                protocol: canon_req.protocol.clone(),
+                model: canon_req.model.clone(),
+                stream: canon_req.stream,
+                input_text: canon_req.input_text.clone(),
+                raw_body: move sanitized_raw,
+            }
             let pre_req = weir.workerd.PreDispatchRequest {
-                request: canon_req.clone(),
+                request: move ipc_canon,
                 principal: principal.clone(),
                 inline_budget_ms: cfg.server.inline_budget_ms,
                 inline_steps: move w_inline,
@@ -326,7 +356,8 @@ pub fn handle_request(
                         return json_error(st, code, msg)
                     }
                     if pr.action == "mutate" {
-                        if !pr.mutated_body.is_empty() {
+                        // Guard against overwriting original embedded media blobs with IPC omission placeholders
+                        if !pr.mutated_body.is_empty() && !weir.ir.contains_media_placeholder(pr.mutated_body) {
                             effective_body = pr.mutated_body.clone()
                         } else if !pr.mutated_input_text.is_empty() && !canon_req.input_text.is_empty() {
                             let enc_orig = std.json.encode<str>(canon_req.input_text)
@@ -349,26 +380,33 @@ pub fn handle_request(
         }
     }
 
-    // Stage 3: Upstream dispatch (zero-loss native pass-through or cross-provider translation)
+    // Stage 3: Upstream dispatch (zero-loss native/binary pass-through or cross-provider translation)
     let up_auth = weir.auth.resolve_upstream_auth(up, creds, auth_hook_opt)
-    let same_protocol = protocols_compatible(ingress_proto, up.protocol)
-    let upstream_path = build_upstream_path(path_str, target.upstream_name, ingress_proto, up.protocol, target.effective_model, canon_req.stream)
+    let same_protocol = protocols_compatible(ingress_proto, up.protocol) || is_binary_req
+    let upstream_path = build_upstream_path(path_str, query_str, target.upstream_name, ingress_proto, up.protocol, target.effective_model, canon_req.stream, is_binary_req)
     let upstream_url = join_base_url(up.base_url, upstream_path)
+    let max_resp_bytes: u64 = cfg.server.max_body_mb * 1024 * 1024
 
-    let outbound_body = if same_protocol {
-        let b1 = weir.ir.rewrite_model_if_needed(effective_body, raw_proj.model, target.effective_model)
-        weir.ir.stamp_user_hash_if_enabled(b1, principal.upstream_user_hash, up.stamp_upstream_user_hash)
-    } else if up.protocol == "anthropic_messages" {
-        weir.ir.translate_responses_to_anthropic(canon_req, target.effective_model)
-    } else if up.protocol == "gemini" || up.protocol == "vertex_model_garden" {
-        weir.ir.translate_responses_to_gemini(canon_req)
-    } else if up.protocol == "bedrock_converse" {
-        weir.ir.translate_responses_to_bedrock(canon_req)
+    let c_req = if is_binary_req {
+        let raw_vec: Vec<u8> = []
+        raw_vec.push_bytes(req.body_bytes())
+        build_upstream_bytes_request(req, upstream_url, move raw_vec, req_ct, up_auth, up, max_resp_bytes)
     } else {
-        weir.ir.rewrite_model_if_needed(effective_body, raw_proj.model, target.effective_model)
+        let outbound_body = if same_protocol {
+            let b1 = weir.ir.rewrite_model_if_needed(effective_body, raw_proj.model, target.effective_model)
+            weir.ir.stamp_user_hash_if_enabled(b1, principal.upstream_user_hash, up.stamp_upstream_user_hash)
+        } else if up.protocol == "anthropic_messages" {
+            weir.ir.translate_responses_to_anthropic(canon_req, target.effective_model)
+        } else if up.protocol == "gemini" || up.protocol == "vertex_model_garden" {
+            weir.ir.translate_responses_to_gemini(canon_req)
+        } else if up.protocol == "bedrock_converse" {
+            weir.ir.translate_responses_to_bedrock(canon_req)
+        } else {
+            weir.ir.rewrite_model_if_needed(effective_body, raw_proj.model, target.effective_model)
+        }
+        build_upstream_client_request(req, upstream_url, outbound_body, up_auth, up, max_resp_bytes)
     }
 
-    let c_req = build_upstream_client_request(req, upstream_url, outbound_body, up_auth, up)
     let up_t0 = std.perf.now_ns()
     let up_resp = http.Client.execute(c_req) catch {
         http.ClientError.Request { .. } => return json_error(502, "upstream_unreachable", "Failed to reach upstream '${target.upstream_name}'")
@@ -378,9 +416,37 @@ pub fn handle_request(
 
     let up_status = up_resp.status
     let up_ct = up_resp.header("content-type") ?? "application/json"
-    let up_body = up_resp.text() catch {
-        http.ClientError.Request { .. } => ""
-        http.ClientError.Response { .. } => ""
+    let up_raw_bytes = up_resp.bytes()
+    let up_text_opt: Option<str> = if is_binary_media_ct(up_ct) {
+        .None
+    } else {
+        try {
+            .Some(std.text.from_utf8_slice(up_raw_bytes)?)
+        } catch {
+            std.Malformed { .. } => .None
+        }
+    }
+
+    // Preserve binary media responses (images, video, audio, PDF, octet-stream) bit-for-bit
+    if up_text_opt.is_none() {
+        m.record_inline_ttft(target.upstream_name, target.effective_model, inline_overhead_ms)
+        m.record_upstream(target.upstream_name, target.effective_model, up_auth.auth_source, upstream_ttft_ms, 0, 0)
+        let out_bytes: Vec<u8> = []
+        out_bytes.push_bytes(up_raw_bytes)
+        let bin_r = http.Response.bytes(up_status, move out_bytes)
+            .with_content_type(up_ct)
+            .with_header("x-weir-upstream", target.upstream_name)
+            .with_header("x-weir-auth-source", up_auth.auth_source)
+            .with_header("x-weir-inline-overhead-ms", format_ms(inline_overhead_ms))
+        if media_ipc_sanitized {
+            return bin_r.with_header("x-weir-media-ipc-sanitized", "true")
+        }
+        return bin_r
+    }
+
+    let up_body = match up_text_opt {
+        .Some(s) => s
+        .None => ""
     }
 
     // Preserve upstream 4xx/5xx (including 401 + WWW-Authenticate on pass-through) untouched
@@ -432,6 +498,24 @@ pub fn handle_request(
         let w_inline = weir.workerd.resolve_wire_steps(chain.post_inline, state.interceptors)
         let w_tap = weir.workerd.resolve_wire_steps(chain.post_tap, state.interceptors)
         if w_inline.len() > 0 || w_tap.len() > 0 {
+            // Sanitize any large base64 media in non-SSE JSON responses before IPC
+            let ipc_events: Vec<weir.ir.CanonicalEvent> = if is_sse {
+                parsed_events.clone()
+            } else {
+                let (san_resp, resp_omitted) = weir.ir.sanitize_media_for_ipc(up_body, cfg.server.media_ipc_max_field_bytes)
+                if resp_omitted {
+                    media_ipc_sanitized = true
+                    let san_list: Vec<weir.ir.CanonicalEvent> = []
+                    san_list.push(weir.ir.CanonicalEvent {
+                        event_type: "text_delta",
+                        delta: san_resp.clone(),
+                        raw_sse: move san_resp,
+                    })
+                    san_list
+                } else {
+                    parsed_events.clone()
+                }
+            }
             let post_req = weir.workerd.PostStreamDispatchRequest {
                 ingress_protocol: ingress_proto.clone(),
                 upstream: target.upstream_name.clone(),
@@ -440,7 +524,7 @@ pub fn handle_request(
                 inline_budget_ms: cfg.server.inline_budget_ms,
                 inline_steps: move w_inline,
                 tap_steps: move w_tap,
-                events: parsed_events.clone(),
+                events: move ipc_events,
             }
             let pt0 = std.perf.now_ns()
             let post_res: Option<weir.workerd.PostStreamDispatchResponse> = try weir.workerd.dispatch_post_stream(cfg.server.workerd_addr, post_req, target.upstream_name, m)
@@ -464,7 +548,7 @@ pub fn handle_request(
                     if pr.mutated {
                         if is_sse {
                             final_body = render_events_to_sse(ingress_proto, pr.events, !same_protocol)
-                        } else if pr.events.len() > 0 {
+                        } else if pr.events.len() > 0 && !weir.ir.contains_media_placeholder(pr.events[0].delta) {
                             final_body = pr.events[0].delta.clone()
                         }
                     }
@@ -487,14 +571,35 @@ pub fn handle_request(
     m.record_upstream(target.upstream_name, target.effective_model, up_auth.auth_source, upstream_ttft_ms, in_tok, out_tok)
 
     let overhead_hdr = format_ms(inline_overhead_ms)
-    http.Response.text(up_status, final_body)
+    let ok_r = http.Response.text(up_status, final_body)
         .with_content_type(final_ct)
         .with_header("x-weir-upstream", target.upstream_name)
         .with_header("x-weir-auth-source", up_auth.auth_source)
         .with_header("x-weir-inline-overhead-ms", overhead_hdr)
+    if media_ipc_sanitized {
+        return ok_r.with_header("x-weir-media-ipc-sanitized", "true")
+    }
+    ok_r
+}
+
+priv fn is_binary_media_ct(ct: str) -> bool {
+    let lower = std.text.ascii_lower_str(ct)
+    lower.starts_with("image/")
+        || lower.starts_with("video/")
+        || lower.starts_with("audio/")
+        || lower.starts_with("application/octet-stream")
+        || lower.starts_with("application/pdf")
+}
+
+priv fn is_binary_or_multipart_ct(ct: str) -> bool {
+    let lower = std.text.ascii_lower_str(ct)
+    lower.starts_with("multipart/") || is_binary_media_ct(ct)
 }
 
 priv fn detect_ingress_protocol(path: str) -> str {
+    if path.contains("/v1beta/") || path.contains("/upload/v1beta/") {
+        return "gemini"
+    }
     if path.ends_with("/messages") || path.contains("/v1/messages") {
         return "anthropic_messages"
     }
@@ -508,6 +613,9 @@ priv fn protocols_compatible(ingress_proto: str, upstream_proto: str) -> bool {
     if ingress_proto == upstream_proto {
         return true
     }
+    if ingress_proto == "gemini" && upstream_proto == "vertex_model_garden" {
+        return true
+    }
     if ingress_proto == "openai_responses" && upstream_proto == "opencode" {
         return true
     }
@@ -519,18 +627,23 @@ priv fn protocols_compatible(ingress_proto: str, upstream_proto: str) -> bool {
 
 priv fn build_upstream_path(
     path: str,
+    query: str,
     upstream_name: str,
     ingress_proto: str,
     upstream_proto: str,
     model: str,
     stream: bool,
+    is_binary_req: bool,
 ) -> str {
     let stripped = if path.starts_with("/${upstream_name}/") {
         path[upstream_name.len() + 1..path.len()].clone()
     } else {
         path.clone()
     }
-    if protocols_compatible(ingress_proto, upstream_proto) {
+    if is_binary_req || protocols_compatible(ingress_proto, upstream_proto) {
+        if !query.is_empty() && !stripped.contains("?") {
+            return "${stripped}?${query}"
+        }
         return stripped
     }
     if upstream_proto == "anthropic_messages" {
@@ -543,6 +656,9 @@ priv fn build_upstream_path(
     if upstream_proto == "bedrock_converse" {
         let action = if stream { "converse-stream" } else { "converse" }
         return "/model/${model}/${action}"
+    }
+    if !query.is_empty() && !stripped.contains("?") {
+        return "${stripped}?${query}"
     }
     stripped
 }
@@ -560,22 +676,28 @@ priv fn try_with_header(move req: http.ClientRequest, name: str, value: str) -> 
     }
 }
 
-priv fn build_upstream_client_request(
+priv fn apply_common_upstream_headers(
+    move req: http.ClientRequest,
     orig: http.Request,
-    url: str,
-    body: str,
     up_auth: weir.auth.UpstreamAuth,
     up: weir.config.UpstreamConfig,
 ) -> http.ClientRequest {
-    let req = match orig.method() {
-        http.Method.Get => http.ClientRequest.get(url)
-        _ => http.ClientRequest.post(url).with_json_body(body)
-    }
     if !up_auth.header_name.is_empty() && !up_auth.header_value.is_empty() {
         req = try_with_header(move req, up_auth.header_name, up_auth.header_value)
     }
-    // Preserve provider feature headers on pass-through (never forward x-weir-api-key)
-    let pass_headers: Vec<str> = ["anthropic-version", "anthropic-beta", "openai-beta", "openai-organization", "accept"]
+    // Preserve provider feature and upload headers on pass-through (never forward x-weir-api-key)
+    let pass_headers: Vec<str> = [
+        "anthropic-version",
+        "anthropic-beta",
+        "openai-beta",
+        "openai-organization",
+        "accept",
+        "x-goog-upload-protocol",
+        "x-goog-upload-command",
+        "x-goog-upload-header-content-length",
+        "x-goog-upload-header-content-type",
+        "x-goog-upload-offset",
+    ]
     for h in pass_headers {
         if orig.header(h) is .Some(v) {
             req = try_with_header(move req, h, v)
@@ -585,6 +707,48 @@ priv fn build_upstream_client_request(
         req = try_with_header(move req, "anthropic-version", "2023-06-01")
     }
     req
+}
+
+priv fn build_upstream_client_request(
+    orig: http.Request,
+    url: str,
+    body: str,
+    up_auth: weir.auth.UpstreamAuth,
+    up: weir.config.UpstreamConfig,
+    max_resp_bytes: u64,
+) -> http.ClientRequest {
+    let req = match orig.method() {
+        http.Method.Get => http.ClientRequest.get(url)
+        http.Method.Delete => http.ClientRequest.delete(url)
+        http.Method.Put => http.ClientRequest.put(url).with_json_body(body)
+        http.Method.Patch => http.ClientRequest.patch(url).with_json_body(body)
+        _ => http.ClientRequest.post(url).with_json_body(body)
+    }
+    req = req.with_max_response_bytes(max_resp_bytes)
+    apply_common_upstream_headers(move req, orig, up_auth, up)
+}
+
+priv fn build_upstream_bytes_request(
+    orig: http.Request,
+    url: str,
+    move raw_bytes: Vec<u8>,
+    content_type: str,
+    up_auth: weir.auth.UpstreamAuth,
+    up: weir.config.UpstreamConfig,
+    max_resp_bytes: u64,
+) -> http.ClientRequest {
+    let req = match orig.method() {
+        http.Method.Get => http.ClientRequest.get(url)
+        http.Method.Delete => http.ClientRequest.delete(url)
+        http.Method.Put => http.ClientRequest.put(url).with_bytes_body(move raw_bytes)
+        http.Method.Patch => http.ClientRequest.patch(url).with_bytes_body(move raw_bytes)
+        _ => http.ClientRequest.post(url).with_bytes_body(move raw_bytes)
+    }
+    if !content_type.is_empty() {
+        req = try_with_header(move req, "content-type", content_type)
+    }
+    req = req.with_max_response_bytes(max_resp_bytes)
+    apply_common_upstream_headers(move req, orig, up_auth, up)
 }
 
 /// Splits an SSE text payload (`\n\n`-delimited frames) into `CanonicalEvent`s.

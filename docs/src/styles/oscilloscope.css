@@ -1,6 +1,7 @@
 /* Import official elithrar/oscilloscope theme stylesheets directly */
 @import "@fontsource/fira-mono/latin-400.css";
 @import "@fontsource/fira-mono/latin-500.css";
+@import "@fontsource/fira-mono/latin-700.css";
 @import "../../vendor/oscilloscope/theme/tokens.css";
 @import "../../vendor/oscilloscope/theme/controls.css";
 @import "../../vendor/oscilloscope/theme/navigation.css";

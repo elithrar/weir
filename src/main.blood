@@ -12,8 +12,32 @@ layer WeirApp(
         b.add(http.Method.Post, "/v1/chat/completions", 11)?
         b.add(http.Method.Post, "/v1/messages", 12)?
         b.add(http.Method.Get, "/v1/models", 13)?
-        b.add(http.Method.Post, "/:provider/v1/*rest", 20)?
-        b.add(http.Method.Get, "/:provider/v1/*rest", 21)?
+        // Multimodal file, image, audio, and video pass-through routes
+        b.add(http.Method.Post, "/v1/files", 14)?
+        b.add(http.Method.Get, "/v1/files", 15)?
+        b.add(http.Method.Get, "/v1/files/*rest", 16)?
+        b.add(http.Method.Delete, "/v1/files/*rest", 17)?
+        b.add(http.Method.Post, "/v1/images/*rest", 18)?
+        b.add(http.Method.Post, "/v1/audio/*rest", 19)?
+        b.add(http.Method.Post, "/v1/videos", 22)?
+        b.add(http.Method.Get, "/v1/videos/*rest", 23)?
+        b.add(http.Method.Delete, "/v1/videos/*rest", 24)?
+        // Native Gemini / Vertex AI multimodal routes (including Gemini CLI)
+        b.add(http.Method.Post, "/v1beta/*rest", 30)?
+        b.add(http.Method.Get, "/v1beta/*rest", 31)?
+        b.add(http.Method.Put, "/v1beta/*rest", 32)?
+        b.add(http.Method.Delete, "/v1beta/*rest", 33)?
+        b.add(http.Method.Post, "/upload/v1beta/*rest", 34)?
+        b.add(http.Method.Put, "/upload/v1beta/*rest", 35)?
+        // Provider-prefixed pass-through routes
+        b.add(http.Method.Post, "/:provider/v1/*rest", 40)?
+        b.add(http.Method.Get, "/:provider/v1/*rest", 41)?
+        b.add(http.Method.Put, "/:provider/v1/*rest", 42)?
+        b.add(http.Method.Delete, "/:provider/v1/*rest", 43)?
+        b.add(http.Method.Post, "/:provider/v1beta/*rest", 44)?
+        b.add(http.Method.Get, "/:provider/v1beta/*rest", 45)?
+        b.add(http.Method.Post, "/:provider/upload/*rest", 46)?
+        b.add(http.Method.Put, "/:provider/upload/*rest", 47)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -183,6 +207,7 @@ priv fn run_cli() needs { std.sys.Host, http.Client, crypto.Crypto } fails { wei
         let m = weir.telemetry.WeirMetrics.new()?
         defer m.close()
 
+        let max_body_bytes: u64 = state.config.server.max_body_mb * 1024 * 1024
         let shared_state = std.sync.Shared.new_mutex(move state)
         defer std.sync.Shared.release_mutex(move shared_state)
 
@@ -203,6 +228,9 @@ priv fn run_cli() needs { std.sys.Host, http.Client, crypto.Crypto } fails { wei
         }
         let opts = http.ServeOptions {
             addr: bind_addr,
+            config: http.Config {
+                max_body: max_body_bytes,
+            },
             tick_ms: .Some(2000),
         }
 

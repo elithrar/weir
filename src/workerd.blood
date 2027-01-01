@@ -132,7 +132,7 @@ pub fn generate_capnp(cfg: weir.config.WeirConfig, dispatcher_path: str) -> str 
     out.push(");\n\n")
     out.push("const dispatcherWorker :Workerd.Worker = (\n")
     out.push("  modules = [(name = \"dispatcher.js\", esModule = embed \"${dispatcher_path}\")],\n")
-    out.push("  compatibilityDate = \"2026-12-01\",\n")
+    out.push("  compatibilityDate = \"2026-12-29\",\n")
     out.push("  globalOutbound = \"egress-net\",\n")
     out.push("  bindings = [\n")
     out.push("    (name = \"LOADER\", workerLoader = (id = \"weir-interceptors\", limits = (memoryMb = ${mem_mb}))),\n")

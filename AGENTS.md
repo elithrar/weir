@@ -34,8 +34,11 @@ Blood gotchas:
 - **Security invariants**:
   - `x-weir-api-key` is always stripped before upstream dispatch; never forward caller `Authorization` on `managed` routes.
   - Ignore `X-Gateway-*` headers unless `server.trusted_proxy_headers: true`.
-  - Keep `workerd.isolate_memory_mb <= 3584` and require non-empty `http.allowed_hosts` whenever `http.enabled: true`.
+  - Keep `workerd.isolate_memory_mb <= 3584`, `server.max_body_mb` in `1..512`, `manifest.entry` strictly relative without `..`, non-empty `http.allowed_hosts` when `http.enabled: true`, and valid `auth.jwt_issuers` (`HS256|HS384|HS512|EdDSA` + `key_ref`).
   - Secrets are never stored inline in `weir.jsonc`; resolve via `env:*`, `file:*`, `WEIR_SECRET_*`, or `WEIR_KEY_*`.
+- **Multimodal & media-safe IPC**:
+  - Raw binary/multipart uploads (`/v1/files`, `/v1/images/*`, `/v1/audio/*`, `/v1/videos*`, `/upload/v1beta/*`) and native Gemini `/v1beta/*` (with `x-goog-api-key` and query params like `?alt=sse`) pass through bit-for-bit without UTF-8/JSON coercion.
+  - Embedded base64/data-URI media blobs in JSON requests/responses are stripped to `[weir:media_omitted ...]` placeholders before loopback IPC to `workerd` (controlled by `server.media_ipc_max_field_bytes`, default 4096) while Blood preserves the original bytes intact for upstream dispatch.
 
 ## Interceptors & Capabilities
 

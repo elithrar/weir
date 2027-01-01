@@ -27,6 +27,7 @@ pub struct IncomingCredentials {
     pub admission_token: str = ""      // From `x-weir-api-key` (never forwarded upstream!)
     pub authorization_header: str = "" // Raw `Authorization` header
     pub anthropic_api_key: str = ""    // Raw `x-api-key` header
+    pub google_api_key: str = ""       // Raw `x-goog-api-key` header
     pub proxy_user: str = ""           // Only populated if trusted_proxy_headers=true
     pub proxy_group: str = ""          // Only populated if trusted_proxy_headers=true
 }
@@ -85,6 +86,7 @@ pub fn extract_credentials(
     let admission = req.header(adm_name) ?? ""
     let auth_hdr = req.header("authorization") ?? ""
     let x_api_key = req.header("x-api-key") ?? ""
+    let x_goog_key = req.header("x-goog-api-key") ?? ""
 
     let proxy_user = if cfg.server.trusted_proxy_headers {
         req.header("x-gateway-user") ?? ""
@@ -101,6 +103,7 @@ pub fn extract_credentials(
         admission_token: move admission,
         authorization_header: move auth_hdr,
         anthropic_api_key: move x_api_key,
+        google_api_key: move x_goog_key,
         proxy_user: move proxy_user,
         proxy_group: move proxy_group,
     }
@@ -113,6 +116,9 @@ pub fn primary_credential_secret(creds: IncomingCredentials) -> str {
     }
     if !creds.anthropic_api_key.is_empty() {
         return creds.anthropic_api_key.clone()
+    }
+    if !creds.google_api_key.is_empty() {
+        return creds.google_api_key.clone()
     }
     if !creds.authorization_header.is_empty() {
         return extract_bearer(creds.authorization_header)
@@ -351,6 +357,8 @@ pub fn resolve_upstream_auth(
                 h.upstream_auth_header.clone()
             } else if up.protocol == "anthropic_messages" {
                 "x-api-key"
+            } else if up.protocol == "gemini" {
+                "x-goog-api-key"
             } else {
                 "authorization"
             }
@@ -371,6 +379,13 @@ pub fn resolve_upstream_auth(
                 auth_source: "passthrough",
             }
         }
+        if (up.protocol == "gemini" || up.protocol == "vertex_model_garden") && !creds.google_api_key.is_empty() {
+            return UpstreamAuth {
+                header_name: "x-goog-api-key",
+                header_value: creds.google_api_key.clone(),
+                auth_source: "passthrough",
+            }
+        }
         if !creds.authorization_header.is_empty() {
             return UpstreamAuth {
                 header_name: "authorization",
@@ -382,6 +397,13 @@ pub fn resolve_upstream_auth(
             return UpstreamAuth {
                 header_name: "x-api-key",
                 header_value: creds.anthropic_api_key.clone(),
+                auth_source: "passthrough",
+            }
+        }
+        if !creds.google_api_key.is_empty() {
+            return UpstreamAuth {
+                header_name: "x-goog-api-key",
+                header_value: creds.google_api_key.clone(),
                 auth_source: "passthrough",
             }
         }

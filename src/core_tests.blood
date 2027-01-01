@@ -203,3 +203,64 @@ test "telemetry registry exports Prometheus histograms for inline TTFT and billi
     assert prom.contains("weir_upstream_tokens_total")
     assert prom.contains("auth_source=\"passthrough\"")
 }
+
+test "media-safe IPC strips base64 image and video blobs while keeping text intact" {
+    let fake_b64: str = ""
+    let i: u64 = 0
+    while i < 64 {
+        fake_b64.push("QUFBQUFBQUFBQUFB")
+        i += 1
+    }
+    let oai_media = "{\"model\":\"gpt-5\",\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Describe this video and SSN 123-45-6789\"},{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,${fake_b64}\"}]}]}"
+    let (san1, omitted1) = weir.ir.sanitize_media_for_ipc(oai_media, 256)
+    assert omitted1
+    assert san1.contains("Describe this video and SSN 123-45-6789")
+    assert san1.contains("[weir:media_omitted type=data_uri")
+    assert !san1.contains(fake_b64)
+    assert weir.ir.contains_media_placeholder(san1)
+    // Verify sanitized output remains valid JSON
+    let _parsed1 = std.json.Value.parse(san1)?
+
+    let gemini_video = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"Summarize clip\"},{\"inlineData\":{\"mimeType\":\"video/mp4\",\"data\":\"${fake_b64}\"}}]}]}"
+    let (san2, omitted2) = weir.ir.sanitize_media_for_ipc(gemini_video, 256)
+    assert omitted2
+    assert san2.contains("Summarize clip")
+    assert san2.contains("[weir:media_omitted field=data")
+    assert !san2.contains(fake_b64)
+    let _parsed2 = std.json.Value.parse(san2)?
+}
+
+test "Gemini path model extraction, request projection, and SSE parsing" {
+    let model = weir.ir.extract_gemini_model_from_path("/v1beta/models/gemini-2.5-pro:streamGenerateContent")
+    assert model == "gemini-2.5-pro"
+
+    let body = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"Check this image\"}]}]}"
+    let proj = weir.ir.project_request("/v1beta/models/gemini-2.5-pro:streamGenerateContent", "gemini", "gemini", body)
+    assert proj.model == "gemini-2.5-pro"
+    assert proj.stream
+    assert proj.input_text == "Check this image"
+
+    let g_sse = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Looks great!\"}]}}],\"usageMetadata\":{\"promptTokenCount\":12,\"candidatesTokenCount\":5}}\n\n"
+    let gevs = weir.proxy.split_sse_to_canonical(g_sse)
+    assert gevs.len() == 1
+    assert gevs[0].event_type == "text_delta"
+    assert gevs[0].delta == "Looks great!"
+    assert gevs[0].input_tokens == 12
+    assert gevs[0].output_tokens == 5
+}
+
+test "config validation rejects manifest.entry path traversal and invalid max_body_mb" {
+    let cfg = weir.config.WeirConfig {
+        server: weir.config.ServerConfig { max_body_mb: 0 },
+    }
+    cfg.upstreams.insert("openai", weir.config.UpstreamConfig { base_url: "https://api.openai.com" })
+    let manifests: Map<str, weir.config.InterceptorManifest> = Map.new()
+    manifests.insert("evil", weir.config.InterceptorManifest {
+        name: "evil",
+        entry: "../../etc/passwd",
+        stages: ["pre"],
+    })
+    let errs = weir.config.validate(cfg, manifests)
+    assert errs.len() >= 2
+}
+

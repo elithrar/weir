@@ -23,35 +23,59 @@ pub struct CanonicalRequest {
     pub raw_body: str = ""
 }
 
+/// Extracts the Gemini model ID from paths like `/v1beta/models/gemini-2.5-pro:streamGenerateContent`.
+pub fn extract_gemini_model_from_path(route: str) -> str {
+    let marker = "/models/"
+    let idx = route.find(marker) catch {
+        std.NotFound { .. } => return ""
+    }
+    let rest = route[idx + marker.len()..route.len()].clone()
+    let end: u64 = rest.len()
+    let i: u64 = 0
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if b == ':' || b == '/' || b == '?' {
+            end = i
+            break
+        }
+        i += 1
+    }
+    rest[0..end].clone()
+}
+
 /// Extracts `model`, `stream`, and a flat `input_text` projection from an OpenAI Responses,
-/// OpenAI Chat Completions, or Anthropic Messages JSON request body without mutating it.
+/// OpenAI Chat Completions, Anthropic Messages, or native Gemini JSON request body without mutating it.
 pub fn project_request(
     route: str,
     upstream: str,
     protocol: str,
     raw_body: str,
 ) -> CanonicalRequest {
+    let path_model = extract_gemini_model_from_path(route)
+    let path_stream = route.contains(":streamGenerateContent") || route.contains("alt=sse")
+
     let val = std.json.Value.parse(raw_body) catch {
         std.json.Bad { .. } => {
             return CanonicalRequest {
                 route: route.clone(),
                 upstream: upstream.clone(),
                 protocol: protocol.clone(),
-                model: "",
-                stream: false,
+                model: move path_model,
+                stream: path_stream,
                 input_text: "",
                 raw_body: raw_body.clone(),
             }
         }
     }
 
-    let model = match val.get_view("model") {
+    let body_model = match val.get_view("model") {
         .Some(v) => v.as_str() ?? ""
         .None => ""
     }
+    let model = if !body_model.is_empty() { body_model } else { path_model }
     let stream = match val.get_view("stream") {
-        .Some(v) => v.as_bool() ?? false
-        .None => false
+        .Some(v) => v.as_bool() ?? path_stream
+        .None => path_stream
     }
 
     let text: str = ""
@@ -67,6 +91,22 @@ pub fn project_request(
     if val.get_view("messages") is .Some(msgs) {
         if msgs.is_array() {
             extract_messages_text(msgs, mut text)
+        }
+    }
+    // Gemini native API: `contents` array (`parts[].text`) + `systemInstruction`
+    if val.get_view("systemInstruction") is .Some(si) {
+        extract_gemini_parts(si, mut text)
+    }
+    if val.get_view("contents") is .Some(contents) {
+        if contents.is_array() {
+            let cn = contents.len()
+            let ci: u64 = 0
+            while ci < cn {
+                if contents.at_view(ci) is .Some(item) {
+                    extract_gemini_parts(item, mut text)
+                }
+                ci += 1
+            }
         }
     }
     // Anthropic top-level `system`
@@ -87,6 +127,28 @@ pub fn project_request(
         stream: stream,
         input_text: move text,
         raw_body: raw_body.clone(),
+    }
+}
+
+priv fn extract_gemini_parts(obj: std.json.Value, mut out: str) {
+    if obj.get_view("parts") is .Some(parts) {
+        if parts.is_array() {
+            let pn = parts.len()
+            let pi: u64 = 0
+            while pi < pn {
+                if parts.at_view(pi) is .Some(part) {
+                    if part.get_view("text") is .Some(tv) {
+                        if tv.as_str() is .Some(ts) {
+                            if !out.is_empty() {
+                                out.push("\n")
+                            }
+                            out.push(ts)
+                        }
+                    }
+                }
+                pi += 1
+            }
+        }
     }
 }
 
@@ -122,6 +184,131 @@ priv fn extract_messages_text(arr: std.json.Value, mut out: str) {
         }
         i += 1
     }
+}
+
+/// Returns true if a JSON string value contains an embedded multimodal data URI
+/// (image, video, audio, PDF, or binary octet-stream).
+priv fn is_media_data_uri(inner: str) -> bool {
+    inner.starts_with("data:image/")
+        || inner.starts_with("data:video/")
+        || inner.starts_with("data:audio/")
+        || inner.starts_with("data:application/pdf")
+        || inner.starts_with("data:application/octet-stream")
+}
+
+/// Returns true if a JSON object key conventionally carries base64-encoded media bytes
+/// (Anthropic `source.data`, Gemini `inlineData.data`, OpenAI `b64_json`, Bedrock `bytes`).
+priv fn is_media_blob_key(key: str) -> bool {
+    key == "data"
+        || key == "b64_json"
+        || key == "bytes"
+        || key == "image_bytes"
+        || key == "video_bytes"
+        || key == "audio_bytes"
+        || key == "file_data"
+}
+
+/// Strips large embedded base64 / data-URI media payloads from a JSON string before crossing
+/// loopback IPC to `workerd` so multi-MB images or video cannot OOM memory-capped V8 isolates.
+/// Blood keeps the original `effective_body` intact for upstream dispatch.
+pub fn sanitize_media_for_ipc(raw_body: str, max_field_bytes: u64) -> (str, bool) {
+    let threshold: u64 = if max_field_bytes == 0 { 4096 } else { max_field_bytes }
+    let data_uri_min: u64 = if threshold < 128 { threshold } else { 128 }
+    let n = raw_body.len()
+    let out: str = ""
+    let omitted: bool = false
+    let last_key: str = ""
+    let expecting_value: bool = false
+
+    let i: u64 = 0
+    while i < n {
+        let b = raw_body.byte(i)
+        if b == '"' {
+            // Scan string literal ending at unescaped `"`
+            let j: u64 = i + 1
+            while j < n {
+                let c = raw_body.byte(j)
+                if c == '\\' {
+                    j += 2
+                    continue
+                }
+                if c == '"' {
+                    break
+                }
+                j += 1
+            }
+            if j >= n {
+                // Unterminated string; copy remainder safely
+                out.push(raw_body[i..n].clone())
+                break
+            }
+
+            // Peek next non-whitespace byte after closing quote to see if this is an object key
+            let k: u64 = j + 1
+            while k < n {
+                let ws = raw_body.byte(k)
+                if ws == ' ' || ws == '\t' || ws == '\r' || ws == '\n' {
+                    k += 1
+                } else {
+                    break
+                }
+            }
+            let is_key = k < n && raw_body.byte(k) == ':'
+            let inner_len = j - (i + 1)
+
+            if is_key {
+                let key_str = raw_body[i + 1..j].clone()
+                out.push(raw_body[i..j + 1].clone())
+                last_key = move key_str
+                expecting_value = true
+            } else {
+                let should_omit: bool = false
+                let kind_tag: str = ""
+                if inner_len > data_uri_min {
+                    let prefix_end = if i + 1 + 40 < j { i + 1 + 40 } else { j }
+                    let prefix = raw_body[i + 1..prefix_end].clone()
+                    if is_media_data_uri(prefix) {
+                        should_omit = true
+                        kind_tag = "type=data_uri"
+                    }
+                }
+                if !should_omit && expecting_value && inner_len > threshold && is_media_blob_key(last_key) {
+                    should_omit = true
+                    kind_tag = "field=${last_key}"
+                }
+
+                if should_omit {
+                    out.push("\"[weir:media_omitted ${kind_tag} bytes=${inner_len}]\"")
+                    omitted = true
+                } else {
+                    out.push(raw_body[i..j + 1].clone())
+                }
+                expecting_value = false
+                last_key = ""
+            }
+            i = j + 1
+            continue
+        }
+
+        // Copy raw structural byte chunk until next quote
+        let start = i
+        while i < n && raw_body.byte(i) != '"' {
+            let ch = raw_body.byte(i)
+            if ch == '{' || ch == '}' || ch == '[' || ch == ']' || ch == ',' {
+                expecting_value = false
+                last_key = ""
+            }
+            i += 1
+        }
+        out.push(raw_body[start..i].clone())
+    }
+
+    (move out, omitted)
+}
+
+/// Returns true if a string contains a Weir IPC media omission placeholder.
+pub fn contains_media_placeholder(s: str) -> bool {
+    s.contains("[weir:media_omitted ")
 }
 
 /// Parses a single SSE `data: ...` JSON payload (OpenAI Responses, Chat Completions,
@@ -245,6 +432,47 @@ pub fn parse_sse_event(raw_sse: str, data_json: str) -> CanonicalEvent {
         }
     }
 
+    // 4. Gemini API: `{"candidates":[{"content":{"parts":[{"text":"..."}]}}],"usageMetadata":{...}}`
+    if val.get_view("candidates") is .Some(cands) {
+        let in_tok: u64 = 0
+        let out_tok: u64 = 0
+        if val.get_view("usageMetadata") is .Some(um) {
+            in_tok = match um.get_view("promptTokenCount") {
+                .Some(x) => x.as_u64() ?? 0
+                .None => 0
+            }
+            out_tok = match um.get_view("candidatesTokenCount") {
+                .Some(x) => x.as_u64() ?? 0
+                .None => 0
+            }
+        }
+        if cands.is_array() && cands.len() > 0 {
+            if cands.at_view(0) is .Some(first) {
+                if first.get_view("content") is .Some(ct) {
+                    let g_text: str = ""
+                    extract_gemini_parts(ct, mut g_text)
+                    if !g_text.is_empty() {
+                        return CanonicalEvent {
+                            event_type: "text_delta",
+                            delta: move g_text,
+                            raw_sse: raw_sse.clone(),
+                            input_tokens: in_tok,
+                            output_tokens: out_tok,
+                        }
+                    }
+                }
+            }
+        }
+        if in_tok > 0 || out_tok > 0 {
+            return CanonicalEvent {
+                event_type: "usage",
+                raw_sse: raw_sse.clone(),
+                input_tokens: in_tok,
+                output_tokens: out_tok,
+            }
+        }
+    }
+
     CanonicalEvent {
         event_type: "passthrough",
         raw_sse: raw_sse.clone(),
@@ -259,6 +487,9 @@ pub fn render_mutated_sse(ingress_protocol: str, new_delta: str) -> str {
     }
     if ingress_protocol == "openai_chat" {
         return "data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":${encoded_delta}}}]}\n\n"
+    }
+    if ingress_protocol == "gemini" {
+        return "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":${encoded_delta}}]}}]}\n\n"
     }
     // Default: OpenAI Responses API
     "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":${encoded_delta}}\n\n"

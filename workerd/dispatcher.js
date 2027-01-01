@@ -11,7 +11,22 @@ export class EgressProxy extends WorkerEntrypoint {
     const { interceptorId, policy, mode, secrets } = this.ctx.props;
     const url = new URL(request.url);
     const method = request.method.toUpperCase();
-    const hostPort = url.port ? `${url.hostname}:${url.port}` : url.hostname;
+    const hostname = url.hostname.toLowerCase();
+    const hostPort = url.port ? `${hostname}:${url.port}` : hostname;
+
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      console.warn(JSON.stringify({
+        event: "weir.egress.denied",
+        interceptor: interceptorId,
+        host: hostPort,
+        method,
+        reason: "protocol_not_allowed",
+      }));
+      return new Response(
+        JSON.stringify({ error: "egress_denied", reason: `protocol ${url.protocol} is not allowed` }),
+        { status: 403, headers: { "content-type": "application/json" } },
+      );
+    }
 
     if (mode === "inline" && !policy.allow_inline) {
       console.warn(JSON.stringify({
@@ -42,8 +57,8 @@ export class EgressProxy extends WorkerEntrypoint {
       );
     }
 
-    const allowedHosts = policy.allowed_hosts || [];
-    const hostOk = allowedHosts.includes(hostPort) || allowedHosts.includes(url.hostname);
+    const allowedHosts = (policy.allowed_hosts || []).map((h) => String(h).toLowerCase());
+    const hostOk = allowedHosts.includes(hostPort) || allowedHosts.includes(hostname);
     if (!hostOk) {
       console.warn(JSON.stringify({
         event: "weir.egress.denied",
@@ -68,7 +83,8 @@ export class EgressProxy extends WorkerEntrypoint {
     }
 
     const headers = new Headers(request.headers);
-    const credRef = policy.credentials?.[hostPort] || policy.credentials?.[url.hostname];
+    const credsMap = policy.credentials || {};
+    const credRef = credsMap[hostPort] || credsMap[hostname] || credsMap[url.hostname];
     if (credRef && secrets && secrets[credRef]) {
       headers.set("authorization", `Bearer ${secrets[credRef]}`);
     }
@@ -333,7 +349,7 @@ function loadDynamicWorker(env, ctx, step) {
     }
 
     return {
-      compatibilityDate: "2026-12-01",
+      compatibilityDate: "2026-12-29",
       mainModule: "__bootstrap.js",
       modules: {
         "__bootstrap.js": buildBootstrapShim(step.manifest),
@@ -470,13 +486,14 @@ async function handlePre(body, env, ctx) {
   let elapsedInlineBudget = 0;
   const budgetMs = body.inline_budget_ms || 150;
 
-  // Fire tap interceptors asynchronously with zero impact on TTFT
+  // Fire tap interceptors asynchronously on an immutable snapshot with zero impact on TTFT
+  const preTapSnapshot = structuredClone(currentReq);
   for (const tapStep of body.tap_steps || []) {
     ctx.waitUntil((async () => {
       try {
         const stub = loadDynamicWorker(env, ctx, tapStep);
         const ep = stub.getEntrypoint("WeirHookEntrypoint");
-        await withTimeout(ep.runPre({ request: currentReq, principal: body.principal }), tapStep.timeout_ms || 1500);
+        await withTimeout(ep.runPre({ request: preTapSnapshot, principal: body.principal }), tapStep.timeout_ms || 1500);
       } catch (err) {
         console.warn(JSON.stringify({ event: "weir.tap.error", stage: "pre", interceptor: tapStep.name, error: String(err) }));
       }
@@ -647,7 +664,7 @@ async function handlePostStream(body, env, ctx) {
           model: body.model,
           holdback_bytes: step.holdback_bytes || 0,
         }),
-        Math.max(step.timeout_ms || 20, 50),
+        step.timeout_ms || 50,
       );
       const elapsed = Number((performance.now() - t0).toFixed(3));
       elapsedInlineBudget += elapsed;
@@ -675,6 +692,7 @@ async function handlePostStream(body, env, ctx) {
       }
     } catch (err) {
       const elapsed = Number((performance.now() - t0).toFixed(3));
+      elapsedInlineBudget += elapsed;
       const outcome = step.failure === "fail_closed" ? "fail_closed" : "fail_open";
       timings.push({ id: step.name, mode: "inline", duration_ms: elapsed, outcome, max_batch_ms: elapsed, error: String(err) });
       if (step.failure === "fail_closed") {

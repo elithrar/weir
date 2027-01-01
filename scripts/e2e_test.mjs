@@ -35,12 +35,15 @@ async function main() {
   const receivedUpstream = [];
   const receivedOlap = [];
 
-  // 1. Mock OpenAI Responses & Anthropic Messages streaming upstream
+  // 1. Mock OpenAI Responses, Anthropic Messages, Gemini native, and binary media upstream
+  const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52]);
   const upstream = await startServer((req, res) => {
-    let body = "";
-    req.on("data", (c) => (body += c));
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
     req.on("end", () => {
-      receivedUpstream.push({ path: req.url, headers: req.headers, body });
+      const rawBuf = Buffer.concat(chunks);
+      const body = rawBuf.toString("utf8");
+      receivedUpstream.push({ path: req.url, method: req.method, headers: req.headers, body, rawBuf });
 
       if (req.url === "/v1/responses") {
         res.writeHead(200, { "content-type": "text/event-stream" });
@@ -68,6 +71,27 @@ async function main() {
         );
         res.write('event: message_stop\ndata: {"type":"message_stop"}\n\n');
         res.end();
+        return;
+      }
+
+      if (req.url === "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse") {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(
+          'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Video looks clear!"}]}}],"usageMetadata":{"promptTokenCount":18,"candidatesTokenCount":6}}\n\n',
+        );
+        res.end();
+        return;
+      }
+
+      if (req.url === "/v1/files" && req.method === "POST") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ id: "file_e2e_123", bytes: rawBuf.length, has_png_magic: rawBuf.includes(pngMagic) }));
+        return;
+      }
+
+      if (req.url === "/v1/files/file_e2e_123/content" && req.method === "GET") {
+        res.writeHead(200, { "content-type": "image/png" });
+        res.end(pngMagic);
         return;
       }
 
@@ -156,6 +180,8 @@ async function main() {
           workerd_addr: `127.0.0.1:${workerdPort}`,
           interceptors_dir: hooksDir,
           inline_budget_ms: 500,
+          max_body_mb: 32,
+          media_ipc_max_field_bytes: 512,
         },
         workerd: {
           binary: WORKERD_BIN,
@@ -176,10 +202,16 @@ async function main() {
             protocol: "anthropic_messages",
             auth_mode: "passthrough",
           },
+          gemini: {
+            base_url: upstream.url,
+            protocol: "gemini",
+            auth_mode: "passthrough",
+          },
         },
         model_routes: [
           { pattern: "gpt-*", upstream: "openai" },
           { pattern: "claude-*", upstream: "anthropic" },
+          { pattern: "gemini-*", upstream: "gemini" },
         ],
         rules: [
           {
@@ -325,6 +357,95 @@ async function main() {
     assert.ok(sse4.includes("response.output_text.delta"), `Expected OpenAI Responses SSE delta, got:\n${sse4}`);
     assert.ok(sse4.includes("Hello from Claude!"), `Expected translated text, got:\n${sse4}`);
 
+    // Test E: Multimodal JSON + media-safe IPC (strips 8 KB base64 image before IPC, redacts text, keeps image intact upstream!)
+    const largeImageB64 = "A".repeat(8192);
+    const dataUri = `data:image/png;base64,${largeImageB64}`;
+    const r5 = await fetch(`${weirUrl}/v1/responses`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer sk-user-multimodal",
+      },
+      body: JSON.stringify({
+        model: "gpt-5",
+        stream: true,
+        input: [
+          {
+            role: "user",
+            content: [
+              { type: "input_text", text: "Describe this image for bob@example.com" },
+              { type: "input_image", image_url: dataUri },
+            ],
+          },
+        ],
+      }),
+    });
+    await r5.text();
+    assert.equal(r5.status, 200, `Multimodal JSON failed: ${r5.status}`);
+    assert.equal(r5.headers.get("x-weir-media-ipc-sanitized"), "true", "Expected x-weir-media-ipc-sanitized header");
+    const lastOai = receivedUpstream[receivedUpstream.length - 1];
+    assert.ok(lastOai.body.includes("[REDACTED_EMAIL]"), "Expected inline text redaction on multimodal request");
+    assert.ok(lastOai.body.includes(dataUri), "Embedded base64 image was corrupted or lost!");
+
+    // Test F: Native Gemini multimodal video pass-through (/v1beta/models/...:streamGenerateContent?alt=sse + x-goog-api-key)
+    const videoB64 = "V".repeat(4096);
+    const r6 = await fetch(`${weirUrl}/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-goog-api-key": "gk-user-gemini-key",
+        "x-weir-api-key": "weir_strip_me",
+      },
+      body: JSON.stringify({
+        contents: [
+          {
+            role: "user",
+            parts: [
+              { text: "Summarize this video" },
+              { inlineData: { mimeType: "video/mp4", data: videoB64 } },
+            ],
+          },
+        ],
+      }),
+    });
+    const sse6 = await r6.text();
+    assert.equal(r6.status, 200, `Gemini native pass-through failed: ${r6.status} ${sse6}`);
+    assert.equal(r6.headers.get("x-weir-upstream"), "gemini");
+    assert.ok(sse6.includes("Video looks clear!"));
+    const gemReq = receivedUpstream[receivedUpstream.length - 1];
+    assert.equal(gemReq.headers["x-goog-api-key"], "gk-user-gemini-key");
+    assert.equal(gemReq.headers["x-weir-api-key"], undefined, "x-weir-api-key leaked to Gemini upstream!");
+    assert.ok(gemReq.body.includes(videoB64), "Gemini inlineData video payload lost!");
+
+    // Test G: Raw binary multipart/form-data upload + binary image/png response pass-through
+    const boundary = "----WeirBoundary7MA4YWxkTrZu0gW";
+    const multipartPayload = Buffer.concat([
+      Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="purpose"\r\n\r\nvision\r\n--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="frame.png"\r\nContent-Type: image/png\r\n\r\n`),
+      pngMagic,
+      Buffer.from(`\r\n--${boundary}--\r\n`),
+    ]);
+    const r7 = await fetch(`${weirUrl}/v1/files`, {
+      method: "POST",
+      headers: {
+        "content-type": `multipart/form-data; boundary=${boundary}`,
+        authorization: "Bearer sk-user-upload",
+      },
+      body: multipartPayload,
+    });
+    const uploadJson = await r7.json();
+    assert.equal(r7.status, 200);
+    assert.equal(uploadJson.has_png_magic, true, "Binary multipart PNG magic bytes did not survive pass-through!");
+    assert.equal(uploadJson.bytes, multipartPayload.length);
+
+    const r8 = await fetch(`${weirUrl}/v1/files/file_e2e_123/content`, {
+      method: "GET",
+      headers: { authorization: "Bearer sk-user-upload" },
+    });
+    const dlBuf = Buffer.from(await r8.arrayBuffer());
+    assert.equal(r8.status, 200);
+    assert.equal(r8.headers.get("content-type"), "image/png");
+    assert.ok(dlBuf.equals(pngMagic), "Binary PNG response bytes were altered!");
+
     // Wait briefly for ctx.waitUntil() async OLAP tap to land
     await new Promise((r) => setTimeout(r, 400));
     assert.ok(receivedOlap.length >= 1, `Expected OLAP tap delivery, got ${receivedOlap.length}. Logs:\n${weirLogs}`);
@@ -347,7 +468,11 @@ async function main() {
     console.log(`  - Inline pre+post cross-chunk PII redaction verified (holdback_bytes=64)`);
     console.log(`  - Anthropic pass-through + x-weir-api-key anti-leak verified`);
     console.log(`  - Tri-state auth hook (abstain / allow+env.CRYPTO / explicit 401 deny) verified`);
-    console.log(`  - Async tap OLAP export via EgressProxy verified (${receivedOlap.length} row)`);
+    console.log(`  - Cross-provider Codex -> Anthropic SSE translation verified`);
+    console.log(`  - Multimodal JSON media-safe IPC (base64 stripped on IPC, intact upstream) verified`);
+    console.log(`  - Native Gemini /v1beta/* video pass-through + x-goog-api-key verified`);
+    console.log(`  - Binary multipart/form-data upload + image/png download verified`);
+    console.log(`  - Async tap OLAP export via EgressProxy verified (${receivedOlap.length} row(s))`);
     console.log(`  - Built-in /metrics OTel/Prometheus histograms verified`);
   } finally {
     try { process.kill(-weirProc.pid, "SIGTERM"); } catch {}
