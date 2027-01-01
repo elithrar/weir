@@ -175,10 +175,6 @@ summary:focus-visible {
 }
 
 .osc-section-head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 0.75rem;
   border-bottom: 1px solid var(--osc-edge);
   padding-bottom: 0.35rem;
   margin: 0 0 0.85rem 0;
@@ -192,71 +188,88 @@ summary:focus-visible {
   margin: 0;
 }
 
-.osc-ch-tag {
-  font-size: var(--osc-small);
-  color: var(--osc-muted);
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-}
-
-/* Lab-bench cobalt CRT display for the request flowchart */
-.osc-display {
-  background: var(--osc-blue);
-  color: #f5f7ff;
+/* Minimal Oscilloscope Flow diagram */
+.osc-flow-panel {
+  background: var(--osc-panel);
   border: 1px solid var(--osc-edge);
-  box-shadow: var(--osc-well);
-  padding: 0.9rem 1rem 1rem 1rem;
-  margin: 0.9rem 0 1.25rem 0;
+  padding: 0.9rem 1rem 1.05rem 1rem;
+  margin: 0.9rem 0 1.15rem 0;
 }
 
-.osc-display-bar {
+.osc-flow-label {
   display: flex;
-  justify-content: space-between;
   align-items: center;
-  gap: 0.5rem;
+  gap: 0.65rem;
   font-size: var(--osc-small);
-  text-transform: uppercase;
   letter-spacing: 0.08em;
-  color: #c3d6ff;
-  border-bottom: 1px solid #ffffff38;
-  padding-bottom: 0.4rem;
-  margin-bottom: 0.85rem;
+  text-transform: uppercase;
+  color: var(--osc-muted);
+  margin-bottom: 0.65rem;
+}
+
+.osc-flow-label::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--osc-rule);
 }
 
 .osc-flow-svg {
   display: block;
   width: 100%;
+  max-width: 560px;
   height: auto;
+  margin: 0 auto;
 }
 
-/* Cards */
-.osc-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
-  gap: 0.75rem;
-  margin: 0.85rem 0 1rem 0;
+.osc-flow-edge {
+  fill: none;
+  stroke: var(--osc-muted);
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 
-.osc-card {
-  background: var(--osc-panel);
-  border: 1px solid var(--osc-edge);
-  box-shadow: var(--osc-bevel);
-  padding: 0.8rem 0.9rem;
+.osc-flow-box {
+  fill: var(--osc-paper);
+  stroke: var(--osc-edge);
+  stroke-width: 1.25;
 }
 
-.osc-card-title {
-  font-size: var(--osc-small);
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
+.osc-flow-hi {
+  stroke: var(--osc-lit);
+  stroke-width: 1;
+}
+
+.osc-flow-lo {
+  stroke: var(--osc-shade);
+  stroke-width: 1;
+}
+
+.osc-flow-text {
+  fill: var(--osc-ink);
+  font-family: var(--osc-mono);
+  font-size: 13.5px;
+  letter-spacing: 0.04em;
+  text-anchor: middle;
+}
+
+/* Scannable bullet lists */
+.osc-list {
+  margin: 0.65rem 0 1rem 0;
+  padding-left: 1.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.osc-list li {
+  color: var(--osc-ink);
+  font-size: var(--osc-body);
+}
+
+.osc-list li::marker {
   color: var(--osc-level);
-  margin: 0 0 0.35rem 0;
-  font-weight: 500;
-}
-
-.osc-card p {
-  margin: 0;
-  font-size: var(--osc-label);
-  color: var(--osc-muted);
 }
 
 /* Expandable code disclosures (<details>) */
