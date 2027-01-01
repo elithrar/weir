@@ -276,6 +276,46 @@ const opencodeSnippet = `// opencode.json — point OpenCode at Weir for OpenAI 
     }
   }
 }`;
+
+const piSnippet = `// ~/.pi/agent/models.json — route Pi (@earendil-works/pi-coding-agent) through Weir
+{
+  "providers": {
+    "weir-openai": {
+      "baseUrl": "http://127.0.0.1:8787/v1",
+      "api": "openai-responses",
+      "apiKey": "OPENAI_API_KEY",
+      "headers": {
+        "x-weir-api-key": "$WEIR_API_KEY"
+      },
+      "models": [
+        { "id": "gpt-5", "name": "GPT-5 (via Weir)" }
+      ]
+    },
+    "weir-anthropic": {
+      "baseUrl": "http://127.0.0.1:8787",
+      "api": "anthropic-messages",
+      "apiKey": "ANTHROPIC_API_KEY",
+      "models": [
+        { "id": "claude-sonnet-4-6", "name": "Claude Sonnet 4.6 (via Weir)" }
+      ]
+    }
+  }
+}`;
+
+const geminiCliSnippet = `# Gemini CLI (@google/gemini-cli) — bare host without /v1
+# Sends native /v1beta/models/* requests with x-goog-api-key pass-through
+export GOOGLE_GEMINI_BASE_URL="http://127.0.0.1:8787"
+export GEMINI_API_KEY="$GEMINI_API_KEY"
+gemini
+
+# Or persist in ~/.gemini/.env:
+# GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:8787`;
+
+const aiderSnippet = `# Aider — OpenAI-compatible or Anthropic pass-through via Weir
+OPENAI_API_BASE=http://127.0.0.1:8787/v1 aider --model gpt-5
+
+# Or route Claude models through Weir's Anthropic pass-through:
+ANTHROPIC_API_BASE=http://127.0.0.1:8787 aider --model claude-sonnet-4-6`;
 ---
 
 <DocsLayout>
@@ -284,7 +324,8 @@ const opencodeSnippet = `// opencode.json — point OpenCode at Weir for OpenAI 
     <h1>How Weir works</h1>
     <p class="osc-lead">
       Weir is a self-hosted LLM gateway written in Blood that runs hot-reloadable JS/TS interceptors
-      in workerd isolates, keeping your existing client credentials intact.
+      in workerd isolates. Keep your existing client credentials and add redaction, auth, or async
+      taps without rebuilding the proxy.
     </p>
   </header>
 
@@ -294,8 +335,8 @@ const opencodeSnippet = `// opencode.json — point OpenCode at Weir for OpenAI 
       <h2>1. Request Lifecycle</h2>
     </div>
     <p>
-      Blood handles ingress, auth, JSONC routing, and metrics; matched stages make one local IPC hop
-      to workerd.
+      Blood owns ingress, auth, JSONC routing, and metrics. When a rule matches, Blood makes one
+      local IPC hop per stage to workerd.
     </p>
 
     <div class="osc-flow-panel">
@@ -366,10 +407,10 @@ const opencodeSnippet = `// opencode.json — point OpenCode at Weir for OpenAI 
     </div>
 
     <ul class="osc-list">
-      <li>Zero-loss pass-through: raw JSON and SSE pass untouched unless an inline hook mutates them, preserving prompt caching and beta headers.</li>
-      <li>Dual-header auth: <code>x-weir-api-key</code> is always stripped before upstream dispatch; managed routes never forward caller auth headers.</li>
-      <li>Inline vs. tap: inline hooks run synchronously under a strict latency budget; tap hooks fork via <code>ctx.waitUntil()</code> with zero TTFT impact.</li>
-      <li>Managed workerd: <code>weir serve</code> supervises a local workerd process automatically (or pass <code>--workerd-external</code> for a sidecar).</li>
+      <li>Zero-loss pass-through: raw JSON and SSE pass untouched unless an inline hook mutates them, keeping prompt caching and beta headers intact.</li>
+      <li>Dual-header auth: <code>x-weir-api-key</code> is always stripped before upstream dispatch. Managed routes never forward caller auth headers.</li>
+      <li>Inline vs. tap: inline hooks run synchronously under a strict latency budget. Tap hooks fork via <code>ctx.waitUntil()</code> with zero TTFT hit.</li>
+      <li>Managed workerd: <code>weir serve</code> supervises a local workerd process for you, or pass <code>--workerd-external</code> if you already run a sidecar.</li>
     </ul>
   </section>
 
@@ -384,8 +425,8 @@ const opencodeSnippet = `// opencode.json — point OpenCode at Weir for OpenAI 
     </p>
     <ul class="osc-list">
       <li>Blood hashes <code>(code, manifest, secrets)</code> as the <code>WorkerLoader</code> cache key.</li>
-      <li>Saving an edit warms a new V8 isolate in ~1–5 ms while active SSE streams finish on the previous version.</li>
-      <li>Capabilities default to denied and are enforced outside the isolate:</li>
+      <li>Saving a file warms a fresh V8 isolate in ~1–5 ms while in-flight SSE streams finish on the previous version.</li>
+      <li>Capabilities default to off and are enforced outside the isolate:</li>
     </ul>
 
     <div class="osc-table-wrap">
@@ -401,22 +442,22 @@ const opencodeSnippet = `// opencode.json — point OpenCode at Weir for OpenAI 
           <tr>
             <td><code>telemetry</code></td>
             <td><code>logs: true</code></td>
-            <td>Scoped RPC stub with bounded custom metrics; zero network access.</td>
+            <td>Scoped RPC stub with bounded custom metrics. Zero network access.</td>
           </tr>
           <tr>
             <td><code>mutate</code></td>
             <td><code>false</code></td>
-            <td>Mutations and aborts are dropped unless explicitly enabled.</td>
+            <td>Mutations and aborts are ignored unless explicitly allowed.</td>
           </tr>
           <tr>
             <td><code>http</code></td>
             <td><code>false</code></td>
-            <td><code>globalOutbound: null</code> when off; otherwise <code>EgressProxy</code> enforces host/method allowlists, <code>redirect: "manual"</code>, and host-side secrets.</td>
+            <td><code>globalOutbound: null</code> when off. When on, <code>EgressProxy</code> enforces host/method allowlists, <code>redirect: "manual"</code>, and host-side secrets.</td>
           </tr>
           <tr>
             <td><code>crypto</code></td>
             <td><code>false</code></td>
-            <td>Keyless WebCrypto is opt-in; keyed HMAC runs host-side via <code>env.CRYPTO</code> so keys never enter V8.</td>
+            <td>Keyless WebCrypto is opt-in. Keyed HMAC runs host-side via <code>env.CRYPTO</code> so secrets never enter V8.</td>
           </tr>
         </tbody>
       </table>
@@ -428,17 +469,18 @@ const opencodeSnippet = `// opencode.json — point OpenCode at Weir for OpenAI 
     <div class="osc-section-head">
       <h2>3. Configuration (<code>weir.jsonc</code>)</h2>
     </div>
+    <p>Everything is JSONC. No YAML, no TOML, no indentation-induced outages.</p>
     <ul class="osc-list">
       <li>Static boot settings: <code>server.listen</code>, <code>workerd.*</code> CIDR denies, and <code>telemetry.*</code>.</li>
       <li>Hot-reloaded atomically: upstreams, <code>model_routes</code>, auth fingerprints, rules, and interceptor code.</li>
-      <li>Run <code>weir check --config weir.jsonc</code> in CI to validate rules against manifests before deploy.</li>
+      <li>Run <code>weir check --config weir.jsonc</code> in CI to catch bad rules or manifest mismatches before deploy.</li>
     </ul>
 
     <details class="osc-disclosure" open>
       <summary>
         <span class="osc-summary-left">
-          <span class="osc-chevron">▸</span>
-          <strong>weir.jsonc</strong> — Pass-through upstreams + inline PII + async tap
+          <span class="osc-chevron" aria-hidden="true">▸</span>
+          <span class="osc-summary-text"><strong>weir.jsonc</strong> — Pass-through upstreams + inline PII + async tap</span>
         </span>
         <span class="osc-summary-meta">
           <span class="osc-badge">JSONC</span>
@@ -452,8 +494,8 @@ const opencodeSnippet = `// opencode.json — point OpenCode at Weir for OpenAI 
     <details class="osc-disclosure">
       <summary>
         <span class="osc-summary-left">
-          <span class="osc-chevron">▸</span>
-          <strong>manifest.jsonc</strong> — Network-blind inline vs. scoped tap
+          <span class="osc-chevron" aria-hidden="true">▸</span>
+          <span class="osc-summary-text"><strong>manifest.jsonc</strong> — Network-blind inline vs. scoped tap</span>
         </span>
         <span class="osc-summary-meta">
           <span class="osc-badge osc-badge--inline">INLINE</span>
@@ -472,15 +514,15 @@ const opencodeSnippet = `// opencode.json — point OpenCode at Weir for OpenAI 
       <h2>4. Writing Interceptors (TypeScript)</h2>
     </div>
     <p>
-      Hooks receive normalized <code>CanonicalRequest</code> and <code>CanonicalEvent</code> streams,
-      so one script works across OpenAI, Anthropic, Gemini, Bedrock, and OpenCode.
+      Hooks see normalized <code>CanonicalRequest</code> and <code>CanonicalEvent</code> streams, so
+      one script works across OpenAI, Anthropic, Gemini, Bedrock, and OpenCode.
     </p>
 
     <details class="osc-disclosure">
       <summary>
         <span class="osc-summary-left">
-          <span class="osc-chevron">▸</span>
-          <strong>pii-redactor.ts</strong> — Inline pre + streaming post (64B lookahead)
+          <span class="osc-chevron" aria-hidden="true">▸</span>
+          <span class="osc-summary-text"><strong>pii-redactor.ts</strong> — Inline pre + streaming post (64B lookahead)</span>
         </span>
         <span class="osc-summary-meta">
           <span class="osc-badge osc-badge--inline">INLINE</span>
@@ -495,8 +537,8 @@ const opencodeSnippet = `// opencode.json — point OpenCode at Weir for OpenAI 
     <details class="osc-disclosure">
       <summary>
         <span class="osc-summary-left">
-          <span class="osc-chevron">▸</span>
-          <strong>clef-olap-tap.ts</strong> — Async tap to Cloudflare Clef &amp; ClickHouse
+          <span class="osc-chevron" aria-hidden="true">▸</span>
+          <span class="osc-summary-text"><strong>clef-olap-tap.ts</strong> — Async tap to Cloudflare Clef &amp; ClickHouse</span>
         </span>
         <span class="osc-summary-meta">
           <span class="osc-badge osc-badge--tap">TAP</span>
@@ -511,8 +553,8 @@ const opencodeSnippet = `// opencode.json — point OpenCode at Weir for OpenAI 
     <details class="osc-disclosure">
       <summary>
         <span class="osc-summary-left">
-          <span class="osc-chevron">▸</span>
-          <strong>audit-token-exchange.ts</strong> — Tri-state auth + host HMAC
+          <span class="osc-chevron" aria-hidden="true">▸</span>
+          <span class="osc-summary-text"><strong>audit-token-exchange.ts</strong> — Tri-state auth + host HMAC</span>
         </span>
         <span class="osc-summary-meta">
           <span class="osc-badge osc-badge--auth">AUTH</span>
@@ -531,20 +573,29 @@ const opencodeSnippet = `// opencode.json — point OpenCode at Weir for OpenAI 
       <h2>5. Pointing Clients at Weir</h2>
     </div>
     <p>
-      Run <code>weir serve --config ./weir.jsonc</code> and point your client at
-      <code>http://127.0.0.1:8787</code>.
+      Start <code>weir serve --config ./weir.jsonc</code> and point your client at
+      <code>http://127.0.0.1:8787</code>. Your existing upstream keys keep working.
     </p>
 
     <div class="osc-tabs-wrap" data-osc-tabs>
       <div class="osc-tablist" role="tablist" aria-label="Client configuration">
         <button class="osc-tab" role="tab" id="tab-codex" aria-controls="panel-codex" aria-selected="true" tabindex="0">
-          Codex CLI
+          Codex
         </button>
         <button class="osc-tab" role="tab" id="tab-claude" aria-controls="panel-claude" aria-selected="false" tabindex="-1">
-          Claude Code / Desktop
+          Claude Code
         </button>
         <button class="osc-tab" role="tab" id="tab-opencode" aria-controls="panel-opencode" aria-selected="false" tabindex="-1">
           OpenCode
+        </button>
+        <button class="osc-tab" role="tab" id="tab-pi" aria-controls="panel-pi" aria-selected="false" tabindex="-1">
+          Pi
+        </button>
+        <button class="osc-tab" role="tab" id="tab-gemini" aria-controls="panel-gemini" aria-selected="false" tabindex="-1">
+          Gemini CLI
+        </button>
+        <button class="osc-tab" role="tab" id="tab-aider" aria-controls="panel-aider" aria-selected="false" tabindex="-1">
+          Aider
         </button>
       </div>
 
@@ -559,6 +610,18 @@ const opencodeSnippet = `// opencode.json — point OpenCode at Weir for OpenAI 
       <div class="osc-tabpanel" role="tabpanel" id="panel-opencode" aria-labelledby="tab-opencode" hidden>
         <pre><code>{opencodeSnippet}</code></pre>
       </div>
+
+      <div class="osc-tabpanel" role="tabpanel" id="panel-pi" aria-labelledby="tab-pi" hidden>
+        <pre><code>{piSnippet}</code></pre>
+      </div>
+
+      <div class="osc-tabpanel" role="tabpanel" id="panel-gemini" aria-labelledby="tab-gemini" hidden>
+        <pre><code>{geminiCliSnippet}</code></pre>
+      </div>
+
+      <div class="osc-tabpanel" role="tabpanel" id="panel-aider" aria-labelledby="tab-aider" hidden>
+        <pre><code>{aiderSnippet}</code></pre>
+      </div>
     </div>
   </section>
 
@@ -568,7 +631,7 @@ const opencodeSnippet = `// opencode.json — point OpenCode at Weir for OpenAI 
       <h2>6. Built-In OTel Metrics (<code>/metrics</code>)</h2>
     </div>
     <p>
-      Blood wraps every hook automatically so inline latency overhead is always visible:
+      Blood wraps every hook automatically, so a slow inline script has nowhere to hide:
     </p>
 
     <div class="osc-table-wrap">
