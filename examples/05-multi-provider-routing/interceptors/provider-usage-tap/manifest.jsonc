@@ -1,0 +1,15 @@
+{
+  "name": "provider-usage-tap",
+  "entry": "index.js",
+  "stages": ["post"],
+  "capabilities": {
+    "telemetry": {
+      "logs": true,
+      "otel": true,
+      "max_custom_metrics": 4
+    },
+    "mutate": false,
+    "http": { "enabled": false },
+    "crypto": { "enabled": false }
+  }
+}

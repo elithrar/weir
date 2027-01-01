@@ -1,0 +1,44 @@
+{
+  // Static boot config (restart required on change)
+  "server": {
+    "listen": "127.0.0.1:8787",
+    "interceptors_dir": "./interceptors",
+    "trusted_proxy_headers": false,
+    "inline_budget_ms": 150
+  },
+  "telemetry": {
+    "service_name": "weir-passthrough"
+  },
+
+  // Hot-reloadable pass-through auth attribution (no plaintext keys stored)
+  "auth": {
+    "default_groups": ["local-dev"],
+    "key_fingerprints": {
+      // sha256(your_api_key)[0..12] -> principal + groups
+      "a1b2c3d4e5f6": { "user": "local-engineer", "groups": ["engineering"] }
+    }
+  },
+
+  // Pass-through upstreams: caller credentials and native SSE pass untouched
+  "upstreams": {
+    "openai": {
+      "base_url": "https://api.openai.com",
+      "protocol": "openai_responses",
+      "auth_mode": "passthrough",
+      "stamp_upstream_user_hash": false
+    },
+    "anthropic": {
+      "base_url": "https://api.anthropic.com",
+      "protocol": "anthropic_messages",
+      "auth_mode": "passthrough"
+    }
+  },
+
+  "model_routes": [
+    { "pattern": "gpt-*", "upstream": "openai" },
+    { "pattern": "o3*", "upstream": "openai" },
+    { "pattern": "claude-*", "upstream": "anthropic" }
+  ],
+
+  "rules": []
+}

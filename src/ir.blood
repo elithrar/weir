@@ -1,0 +1,325 @@
+namespace weir.ir
+
+/// Canonical streaming event normalized across OpenAI Responses, OpenAI Chat Completions,
+/// Anthropic Messages, Gemini, Bedrock, and OpenCode.
+@derive(std.Json, Eq, Show)
+pub struct CanonicalEvent {
+    pub event_type: str      // "text_delta" | "reasoning_delta" | "tool_call_delta" | "usage" | "done" | "error"
+    pub delta: str = ""
+    pub raw_sse: str = ""    // Preserved verbatim when zero-loss pass-through is active
+    pub input_tokens: u64 = 0
+    pub output_tokens: u64 = 0
+}
+
+/// Canonical request projection passed to `pre` interceptors and cross-provider translators.
+@derive(std.Json, Eq, Show)
+pub struct CanonicalRequest {
+    pub route: str
+    pub upstream: str
+    pub protocol: str
+    pub model: str
+    pub stream: bool = false
+    pub input_text: str = ""
+    pub raw_body: str = ""
+}
+
+/// Extracts `model`, `stream`, and a flat `input_text` projection from an OpenAI Responses,
+/// OpenAI Chat Completions, or Anthropic Messages JSON request body without mutating it.
+pub fn project_request(
+    route: str,
+    upstream: str,
+    protocol: str,
+    raw_body: str,
+) -> CanonicalRequest {
+    let val = std.json.Value.parse(raw_body) catch {
+        std.json.Bad { .. } => {
+            return CanonicalRequest {
+                route: route.clone(),
+                upstream: upstream.clone(),
+                protocol: protocol.clone(),
+                model: "",
+                stream: false,
+                input_text: "",
+                raw_body: raw_body.clone(),
+            }
+        }
+    }
+
+    let model = match val.get_view("model") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    let stream = match val.get_view("stream") {
+        .Some(v) => v.as_bool() ?? false
+        .None => false
+    }
+
+    let text: str = ""
+    // OpenAI Responses API: `input` (string or array of message items)
+    if val.get_view("input") is .Some(inp) {
+        if inp.as_str() is .Some(s) {
+            text.push(s)
+        } else if inp.is_array() {
+            extract_messages_text(inp, mut text)
+        }
+    }
+    // OpenAI Chat Completions / Anthropic Messages: `messages` array
+    if val.get_view("messages") is .Some(msgs) {
+        if msgs.is_array() {
+            extract_messages_text(msgs, mut text)
+        }
+    }
+    // Anthropic top-level `system`
+    if val.get_view("system") is .Some(sys_v) {
+        if sys_v.as_str() is .Some(s) {
+            if !text.is_empty() {
+                text.push("\n")
+            }
+            text.push(s)
+        }
+    }
+
+    CanonicalRequest {
+        route: route.clone(),
+        upstream: upstream.clone(),
+        protocol: protocol.clone(),
+        model: move model,
+        stream: stream,
+        input_text: move text,
+        raw_body: raw_body.clone(),
+    }
+}
+
+priv fn extract_messages_text(arr: std.json.Value, mut out: str) {
+    let n = arr.len()
+    let i: u64 = 0
+    while i < n {
+        if arr.at_view(i) is .Some(item) {
+            if item.get_view("content") is .Some(c) {
+                if c.as_str() is .Some(s) {
+                    if !out.is_empty() {
+                        out.push("\n")
+                    }
+                    out.push(s)
+                } else if c.is_array() {
+                    let cn = c.len()
+                    let ci: u64 = 0
+                    while ci < cn {
+                        if c.at_view(ci) is .Some(part) {
+                            if part.get_view("text") is .Some(tv) {
+                                if tv.as_str() is .Some(ts) {
+                                    if !out.is_empty() {
+                                        out.push("\n")
+                                    }
+                                    out.push(ts)
+                                }
+                            }
+                        }
+                        ci += 1
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+/// Parses a single SSE `data: ...` JSON payload (OpenAI Responses, Chat Completions,
+/// or Anthropic Messages) into a `CanonicalEvent`, keeping `raw_sse` intact for zero-loss pass-through.
+pub fn parse_sse_event(raw_sse: str, data_json: str) -> CanonicalEvent {
+    let trimmed = data_json.trim()
+    if trimmed == "[DONE]" {
+        return CanonicalEvent {
+            event_type: "done",
+            raw_sse: raw_sse.clone(),
+        }
+    }
+    let val = std.json.Value.parse(trimmed) catch {
+        std.json.Bad { .. } => {
+            return CanonicalEvent {
+                event_type: "passthrough",
+                raw_sse: raw_sse.clone(),
+            }
+        }
+    }
+
+    // 1. OpenAI Responses API: `{"type":"response.output_text.delta","delta":"..."}`
+    if val.get_view("type") is .Some(tv) {
+        let ev_type = tv.as_str() ?? ""
+        if ev_type == "response.output_text.delta" {
+            let delta = match val.get_view("delta") {
+                .Some(dv) => dv.as_str() ?? ""
+                .None => ""
+            }
+            return CanonicalEvent {
+                event_type: "text_delta",
+                delta: move delta,
+                raw_sse: raw_sse.clone(),
+            }
+        }
+        if ev_type == "response.reasoning_summary_text.delta" {
+            let delta = match val.get_view("delta") {
+                .Some(dv) => dv.as_str() ?? ""
+                .None => ""
+            }
+            return CanonicalEvent {
+                event_type: "reasoning_delta",
+                delta: move delta,
+                raw_sse: raw_sse.clone(),
+            }
+        }
+        if ev_type == "response.completed" {
+            let in_tok: u64 = 0
+            let out_tok: u64 = 0
+            if val.get_view("response") is .Some(rv) {
+                if rv.get_view("usage") is .Some(uv) {
+                    in_tok = match uv.get_view("input_tokens") {
+                        .Some(x) => x.as_u64() ?? 0
+                        .None => 0
+                    }
+                    out_tok = match uv.get_view("output_tokens") {
+                        .Some(x) => x.as_u64() ?? 0
+                        .None => 0
+                    }
+                }
+            }
+            return CanonicalEvent {
+                event_type: "usage",
+                raw_sse: raw_sse.clone(),
+                input_tokens: in_tok,
+                output_tokens: out_tok,
+            }
+        }
+        // 2. Anthropic Messages API: `{"type":"content_block_delta","delta":{"type":"text_delta","text":"..."}}`
+        if ev_type == "content_block_delta" {
+            if val.get_view("delta") is .Some(dv) {
+                if dv.get_view("text") is .Some(tx) {
+                    if tx.as_str() is .Some(s) {
+                        return CanonicalEvent {
+                            event_type: "text_delta",
+                            delta: move s,
+                            raw_sse: raw_sse.clone(),
+                        }
+                    }
+                }
+            }
+        }
+        if ev_type == "message_delta" {
+            let out_tok: u64 = 0
+            if val.get_view("usage") is .Some(uv) {
+                out_tok = match uv.get_view("output_tokens") {
+                    .Some(x) => x.as_u64() ?? 0
+                    .None => 0
+                }
+            }
+            return CanonicalEvent {
+                event_type: "usage",
+                raw_sse: raw_sse.clone(),
+                output_tokens: out_tok,
+            }
+        }
+        if ev_type == "message_stop" {
+            return CanonicalEvent {
+                event_type: "done",
+                raw_sse: raw_sse.clone(),
+            }
+        }
+    }
+
+    // 3. OpenAI Chat Completions: `{"choices":[{"delta":{"content":"..."}}]}`
+    if val.get_view("choices") is .Some(ch) {
+        if ch.is_array() && ch.len() > 0 {
+            if ch.at_view(0) is .Some(first) {
+                if first.get_view("delta") is .Some(dv) {
+                    if dv.get_view("content") is .Some(cv) {
+                        if cv.as_str() is .Some(s) {
+                            return CanonicalEvent {
+                                event_type: "text_delta",
+                                delta: move s,
+                                raw_sse: raw_sse.clone(),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    CanonicalEvent {
+        event_type: "passthrough",
+        raw_sse: raw_sse.clone(),
+    }
+}
+
+/// Renders a mutated `text_delta` back into the caller's native SSE wire format.
+pub fn render_mutated_sse(ingress_protocol: str, new_delta: str) -> str {
+    let encoded_delta = std.json.encode<str>(new_delta)
+    if ingress_protocol == "anthropic_messages" {
+        return "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":${encoded_delta}}}\n\n"
+    }
+    if ingress_protocol == "openai_chat" {
+        return "data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":${encoded_delta}}}]}\n\n"
+    }
+    // Default: OpenAI Responses API
+    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":${encoded_delta}}\n\n"
+}
+
+/// Translates an OpenAI Responses API request into Anthropic Messages API JSON
+/// when routing Codex CLI (`/v1/responses`) to an Anthropic upstream.
+pub fn translate_responses_to_anthropic(req: CanonicalRequest, effective_model: str) -> str {
+    let model_json = std.json.encode<str>(effective_model)
+    let text_json = std.json.encode<str>(req.input_text)
+    let stream_str = if req.stream { "true" } else { "false" }
+    "{\"model\":${model_json},\"max_tokens\":4096,\"stream\":${stream_str},\"messages\":[{\"role\":\"user\",\"content\":${text_json}}]}"
+}
+
+/// Translates an OpenAI Responses API request into Gemini `generateContent` JSON.
+pub fn translate_responses_to_gemini(req: CanonicalRequest) -> str {
+    let text_json = std.json.encode<str>(req.input_text)
+    "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":${text_json}}]}]}"
+}
+
+/// Translates an OpenAI Responses API request into AWS Bedrock Converse JSON.
+pub fn translate_responses_to_bedrock(req: CanonicalRequest) -> str {
+    let text_json = std.json.encode<str>(req.input_text)
+    "{\"messages\":[{\"role\":\"user\",\"content\":[{\"text\":${text_json}}]}]}"
+}
+
+/// Formats an SSE stream error event when a `fail_closed` inline post-interceptor aborts.
+pub fn render_abort_sse(ingress_protocol: str, code: str, message: str) -> str {
+    let code_json = std.json.encode<str>(code)
+    let msg_json = std.json.encode<str>(message)
+    if ingress_protocol == "anthropic_messages" {
+        return "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":${code_json},\"message\":${msg_json}}}\n\n"
+    }
+    "event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":${code_json},\"message\":${msg_json}}}\n\n"
+}
+
+/// Replaces the `model` string inside a raw JSON body if `effective_model` differs,
+/// preserving all other fields untouched for zero-loss pass-through.
+pub fn rewrite_model_if_needed(raw_body: str, orig_model: str, effective_model: str) -> str {
+    if orig_model == effective_model || orig_model.is_empty() || effective_model.is_empty() {
+        return raw_body.clone()
+    }
+    let needle = "\"model\":\"${orig_model}\""
+    let replacement = "\"model\":\"${effective_model}\""
+    if raw_body.contains(needle) {
+        return raw_body.replace(needle, replacement)
+    }
+    let needle_sp = "\"model\": \"${orig_model}\""
+    let replacement_sp = "\"model\": \"${effective_model}\""
+    raw_body.replace(needle_sp, replacement_sp)
+}
+
+/// Stamps `"user":"<hash>"` into an OpenAI-compatible JSON body when `stamp_upstream_user_hash` is true.
+pub fn stamp_user_hash_if_enabled(raw_body: str, user_hash: str, enabled: bool) -> str {
+    if !enabled || user_hash.is_empty() {
+        return raw_body.clone()
+    }
+    let trimmed = raw_body.trim()
+    if trimmed.len() >= 2 && trimmed.starts_with("{") && trimmed.ends_with("}") && !trimmed.contains("\"user\"") {
+        let inner = trimmed[0..trimmed.len() - 1].clone()
+        return "${inner},\"user\":\"${user_hash}\"}"
+    }
+    raw_body.clone()
+}

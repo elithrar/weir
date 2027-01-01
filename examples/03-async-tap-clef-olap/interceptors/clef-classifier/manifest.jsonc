@@ -1,0 +1,25 @@
+{
+  "name": "clef-classifier",
+  "entry": "index.js",
+  "stages": ["post"],
+  "capabilities": {
+    "telemetry": {
+      "logs": true,
+      "otel": true,
+      "max_custom_metrics": 4
+    },
+    "mutate": false,
+    "http": {
+      "enabled": true,
+      "allow_inline": false, // Enforced by weir check + EgressProxy: tap-only!
+      "allowed_methods": ["POST"],
+      "allowed_hosts": ["api.cloudflare.com"],
+      "max_requests": 1,
+      "timeout_ms": 1200,
+      "credentials": {
+        "api.cloudflare.com": "secret:cf_workers_ai_token"
+      }
+    },
+    "crypto": { "enabled": false }
+  }
+}

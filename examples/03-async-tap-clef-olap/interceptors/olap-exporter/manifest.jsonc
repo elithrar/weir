@@ -1,0 +1,18 @@
+{
+  "name": "olap-exporter",
+  "entry": "index.js",
+  "stages": ["post"],
+  "capabilities": {
+    "telemetry": { "logs": true, "otel": false },
+    "mutate": false,
+    "http": {
+      "enabled": true,
+      "allow_inline": false,
+      "allowed_methods": ["POST"],
+      "allowed_hosts": ["127.0.0.1:8123", "clickhouse.internal:8443"],
+      "max_requests": 1,
+      "timeout_ms": 1500
+    },
+    "crypto": { "enabled": false }
+  }
+}

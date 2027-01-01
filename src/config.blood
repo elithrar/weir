@@ -1,0 +1,341 @@
+namespace weir.config
+
+pub struct ConfigError {
+    pub message: str
+}
+
+/// Static boot-time server settings (restart required on change).
+@derive(std.Json, Eq, Show)
+pub struct ServerConfig {
+    pub listen: str = "127.0.0.1:8787"
+    pub workerd_addr: str = "127.0.0.1:18787"
+    pub workerd_socket: str = ""
+    pub admin_socket: str = ""
+    pub interceptors_dir: str = "./interceptors"
+    pub trusted_proxy_headers: bool = false
+    pub inline_budget_ms: u64 = 150
+}
+
+/// Static boot-time workerd sandbox and supervision settings.
+@derive(std.Json, Eq, Show)
+pub struct WorkerdConfig {
+    pub binary: str = "workerd"
+    pub external: bool = false
+    pub dispatcher_path: str = "./workerd/dispatcher.js"
+    pub allow_private: bool = false
+    pub deny_cidrs: Vec<str> = ["169.254.0.0/16", "fe80::/10"]
+    pub isolate_memory_mb: u64 = 64
+}
+
+/// Static boot-time telemetry pipeline settings.
+@derive(std.Json, Eq, Show)
+pub struct TelemetryConfig {
+    pub service_name: str = "weir"
+    pub otlp_endpoint: str = ""
+    pub record_payload_hashes: bool = true
+}
+
+/// Tier-2 static pass-through principal mapped from `sha256(key)[0..12]`.
+@derive(std.Json, Eq, Show)
+pub struct KeyFingerprintEntry {
+    pub user: str
+    pub groups: Vec<str> = []
+}
+
+/// Minimal stateless OIDC / JWKS / SPIFFE issuer configuration.
+@derive(std.Json, Eq, Show)
+pub struct JwtIssuerConfig {
+    pub issuer: str
+    pub jwks_url: str = ""
+    pub audience: str = ""
+    pub groups_claim: str = "groups"
+    pub user_claim: str = "sub"
+    pub fail_closed: bool = true
+}
+
+/// Hot-reloadable authentication attribution and issuer settings.
+@derive(std.Json, Eq, Show)
+pub struct AuthConfig {
+    pub default_groups: Vec<str> = ["default"]
+    pub key_fingerprints: Map<str, KeyFingerprintEntry> = Map.new()
+    pub jwt_issuers: Vec<JwtIssuerConfig> = []
+    pub admission_header: str = "x-weir-api-key"
+}
+
+/// Hot-reloadable upstream provider definition.
+@derive(std.Json, Eq, Show)
+pub struct UpstreamConfig {
+    pub base_url: str = ""
+    pub protocol: str = "openai_responses"
+    pub auth_mode: str = "passthrough"
+    pub credential_ref: str = ""
+    pub r#region: str = ""
+    pub stamp_upstream_user_hash: bool = false
+}
+
+/// Hot-reloadable model-to-upstream route.
+@derive(std.Json, Eq, Show)
+pub struct ModelRoute {
+    pub pattern: str
+    pub upstream: str
+    pub strip_prefix: str = ""
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct StreamWindowConfig {
+    pub coalesce_ms: u64 = 15
+    pub holdback_bytes: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct InterceptorStep {
+    pub interceptor: str
+    pub mode: str = "inline"
+    pub timeout_ms: u64 = 50
+    pub failure: str = "fail_closed"
+    pub stream: StreamWindowConfig = StreamWindowConfig {}
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RuleMatch {
+    pub all: bool = false
+    pub routes: Vec<str> = []
+    pub upstreams: Vec<str> = []
+    pub models: Vec<str> = []
+    pub groups: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RuleConfig {
+    pub id: str
+    pub priority: u64 = 100
+    pub match_on: RuleMatch = RuleMatch {}
+    pub auth: Vec<InterceptorStep> = []
+    pub pre: Vec<InterceptorStep> = []
+    pub post: Vec<InterceptorStep> = []
+}
+
+/// Top-level `weir.jsonc` configuration.
+@derive(std.Json, Eq, Show)
+pub struct WeirConfig {
+    pub server: ServerConfig = ServerConfig {}
+    pub workerd: WorkerdConfig = WorkerdConfig {}
+    pub telemetry: TelemetryConfig = TelemetryConfig {}
+    pub auth: AuthConfig = AuthConfig {}
+    pub upstreams: Map<str, UpstreamConfig> = Map.new()
+    pub model_routes: Vec<ModelRoute> = []
+    pub rules: Vec<RuleConfig> = []
+}
+
+/// Per-interceptor capability manifest (`interceptors/<name>/manifest.jsonc`).
+@derive(Copy, std.Json, Eq, Show)
+pub struct TelemetryCap {
+    pub logs: bool = true
+    pub otel: bool = false
+    pub max_custom_metrics: u64 = 4
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HttpCap {
+    pub enabled: bool = false
+    pub allow_inline: bool = false
+    pub allowed_methods: Vec<str> = []
+    pub allowed_hosts: Vec<str> = []
+    pub max_requests: u64 = 2
+    pub timeout_ms: u64 = 1000
+    pub credentials: Map<str, str> = Map.new()
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CryptoCap {
+    pub enabled: bool = false
+    pub webcrypto_keyless: bool = false
+    pub keys: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Capabilities {
+    pub telemetry: TelemetryCap = TelemetryCap {}
+    pub mutate: bool = false
+    pub http: HttpCap = HttpCap {}
+    pub crypto: CryptoCap = CryptoCap {}
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct ManifestLimits {
+    pub max_memory_mb: u64 = 32
+    pub cpu_warn_ms: u64 = 10
+}
+
+@derive(std.Json, Eq, Show)
+pub struct InterceptorManifest {
+    pub name: str
+    pub entry: str = "index.js"
+    pub stages: Vec<str> = []
+    pub capabilities: Capabilities = Capabilities {}
+    pub limits: ManifestLimits = ManifestLimits {}
+}
+
+pub struct LoadedInterceptor {
+    pub name: str
+    pub manifest: InterceptorManifest
+    pub code: str
+    pub code_sha256: str
+    pub manifest_sha256: str
+}
+
+/// Parses `weir.jsonc` text into a `WeirConfig`.
+pub fn parse_config(text: str) -> WeirConfig fails { std.Malformed, std.json.Bad } {
+    weir.jsonc.decode<WeirConfig>(text)?
+}
+
+/// Parses an interceptor `manifest.jsonc` text into `InterceptorManifest`.
+pub fn parse_manifest(text: str) -> InterceptorManifest fails { std.Malformed, std.json.Bad } {
+    weir.jsonc.decode<InterceptorManifest>(text)?
+}
+
+/// Returns true if any static boot-only field changed between two configs.
+pub fn static_config_changed(old_cfg: WeirConfig, new_cfg: WeirConfig) -> bool {
+    old_cfg.server.listen != new_cfg.server.listen
+        || old_cfg.server.workerd_addr != new_cfg.server.workerd_addr
+        || old_cfg.server.workerd_socket != new_cfg.server.workerd_socket
+        || old_cfg.server.admin_socket != new_cfg.server.admin_socket
+        || old_cfg.server.interceptors_dir != new_cfg.server.interceptors_dir
+        || old_cfg.server.trusted_proxy_headers != new_cfg.server.trusted_proxy_headers
+        || old_cfg.workerd != new_cfg.workerd
+        || old_cfg.telemetry != new_cfg.telemetry
+}
+
+/// Validates config invariants and cross-checks rules against interceptor manifests.
+pub fn validate(cfg: WeirConfig, manifests: Map<str, InterceptorManifest>) -> Vec<str> {
+    let errors: Vec<str> = []
+
+    if cfg.upstreams.len() == 0 {
+        errors.push("config: at least one upstream must be configured")
+    }
+
+    // Check model_routes point to declared upstreams
+    for mr in cfg.model_routes {
+        if !cfg.upstreams.contains(mr.upstream) {
+            errors.push("model_routes: pattern '${mr.pattern}' references unknown upstream '${mr.upstream}'")
+        }
+    }
+
+    // Validate upstreams
+    let uk = cfg.upstreams.keys_view()
+    for name in uk {
+        if cfg.upstreams.get_view(name) is .Some(up) {
+            if up.auth_mode != "passthrough" && up.auth_mode != "managed" && up.auth_mode != "exchange" {
+                errors.push("upstream '${name}': invalid auth_mode '${up.auth_mode}' (expected passthrough|managed|exchange)")
+            }
+            if up.protocol != "openai_responses"
+                && up.protocol != "openai_chat"
+                && up.protocol != "anthropic_messages"
+                && up.protocol != "gemini"
+                && up.protocol != "vertex_model_garden"
+                && up.protocol != "bedrock_converse"
+                && up.protocol != "opencode" {
+                errors.push("upstream '${name}': unsupported protocol '${up.protocol}'")
+            }
+        }
+    }
+
+    // Validate rules & cross-check manifests
+    for rule in cfg.rules {
+        validate_steps(rule.id, "auth", rule.auth, manifests, mut errors)
+        validate_steps(rule.id, "pre", rule.pre, manifests, mut errors)
+        validate_steps(rule.id, "post", rule.post, manifests, mut errors)
+    }
+
+    errors
+}
+
+priv fn validate_steps(
+    rule_id: str,
+    stage: str,
+    steps: Vec<InterceptorStep>,
+    manifests: Map<str, InterceptorManifest>,
+    mut errors: Vec<str>,
+) {
+    for step in steps {
+        if step.mode != "inline" && step.mode != "tap" {
+            errors.push("rule '${rule_id}' (${stage}): interceptor '${step.interceptor}' has invalid mode '${step.mode}'")
+        }
+        if step.failure != "fail_closed" && step.failure != "fail_open" {
+            errors.push("rule '${rule_id}' (${stage}): interceptor '${step.interceptor}' has invalid failure '${step.failure}'")
+        }
+        if step.timeout_ms == 0 {
+            errors.push("rule '${rule_id}' (${stage}): interceptor '${step.interceptor}' timeout_ms must be > 0")
+        }
+        if manifests.get_view(step.interceptor) is .Some(m) {
+            if !m.stages.contains(stage) {
+                errors.push("rule '${rule_id}': interceptor '${step.interceptor}' does not declare stage '${stage}' in manifest.stages")
+            }
+            if step.mode == "inline" && m.capabilities.http.enabled && !m.capabilities.http.allow_inline {
+                errors.push("rule '${rule_id}' (${stage}): interceptor '${step.interceptor}' has http.allow_inline=false and cannot run inline")
+            }
+            if step.mode == "tap" && step.failure == "fail_closed" {
+                errors.push("rule '${rule_id}' (${stage}): tap interceptor '${step.interceptor}' should use failure='fail_open'")
+            }
+        } else {
+            errors.push("rule '${rule_id}' (${stage}): unknown interceptor '${step.interceptor}' (not found in interceptors_dir)")
+        }
+    }
+}
+
+/// Computes SHA-256 hex digest of a string.
+pub fn sha256_hex(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let digest: [u8; 32] = std.crypto.sha256(bytes.view_of())
+    std.enc.hex_str(digest)
+}
+
+/// Loads all interceptors from `dir` (each subdirectory `<name>/manifest.jsonc` + entry JS).
+pub fn load_interceptors_dir(dir: str) -> Map<str, LoadedInterceptor> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, ConfigError } {
+    let out: Map<str, LoadedInterceptor> = Map.new()
+    if !std.sys.Fs.exists(dir)? {
+        return out
+    }
+    let entries = std.sys.Fs.list(dir)?
+    for entry in entries {
+        if entry.kind == std.sys.FileKind.Dir {
+            let sub = std.path.join(dir, entry.name)
+            let manifest_path = std.path.join(sub, "manifest.jsonc")
+            if std.sys.Fs.exists(manifest_path)? {
+                let m_text = std.sys.Fs.read_text(manifest_path)?
+                let manifest = parse_manifest(m_text)?
+                let entry_path = std.path.join(sub, manifest.entry)
+                if !std.sys.Fs.exists(entry_path)? {
+                    fail ConfigError { message: "interceptor '${manifest.name}': missing entry file '${entry_path}'" }
+                }
+                let code = std.sys.Fs.read_text(entry_path)?
+                let loaded = LoadedInterceptor {
+                    name: manifest.name.clone(),
+                    manifest: move manifest,
+                    code_sha256: sha256_hex(code),
+                    manifest_sha256: sha256_hex(m_text),
+                    code: move code,
+                }
+                out.insert(loaded.name.clone(), move loaded)
+            }
+        }
+    }
+    out
+}
+
+/// Parses `host:port` into `(host, port)`.
+pub fn parse_host_port(addr: str) -> (str, u16) fails { ConfigError } {
+    let pos = addr.find(":") catch {
+        NotFound {} => fail ConfigError { message: "invalid listen address '${addr}': expected host:port" }
+    }
+    let host = addr[0..pos].clone()
+    let port_str = addr[pos + 1..addr.len()].clone()
+    let port_u64 = std.num.parse_u64(port_str) catch {
+        std.Malformed { .. } => fail ConfigError { message: "invalid port in '${addr}'" }
+        std.Overflow {} => fail ConfigError { message: "port out of range in '${addr}'" }
+    }
+    if port_u64 == 0 || port_u64 > 65535 {
+        fail ConfigError { message: "port out of range in '${addr}'" }
+    }
+    (move host, port_u64.to_u16())
+}

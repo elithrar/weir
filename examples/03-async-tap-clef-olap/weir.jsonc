@@ -1,0 +1,43 @@
+{
+  "server": {
+    "listen": "127.0.0.1:8787",
+    "workerd_addr": "127.0.0.1:18787",
+    "interceptors_dir": "./interceptors",
+    "inline_budget_ms": 150
+  },
+  "workerd": {
+    "dispatcher_path": "../../workerd/dispatcher.js",
+    // Allow internal RFC1918 OLAP sink via EgressProxy (link-local/metadata stays denied)
+    "allow_private": true,
+    "deny_cidrs": ["169.254.0.0/16", "fe80::/10"],
+    "isolate_memory_mb": 64
+  },
+  "upstreams": {
+    "openai": {
+      "base_url": "https://api.openai.com",
+      "protocol": "openai_responses",
+      "auth_mode": "passthrough"
+    }
+  },
+  "rules": [
+    {
+      "id": "async-classification-and-olap",
+      "priority": 10,
+      "match_on": { "all": true },
+      "post": [
+        {
+          "interceptor": "clef-classifier",
+          "mode": "tap",
+          "timeout_ms": 1500,
+          "failure": "fail_open"
+        },
+        {
+          "interceptor": "olap-exporter",
+          "mode": "tap",
+          "timeout_ms": 2000,
+          "failure": "fail_open"
+        }
+      ]
+    }
+  ]
+}

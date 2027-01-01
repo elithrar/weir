@@ -1,0 +1,190 @@
+namespace weir.tests
+
+test "jsonc strips line comments, block comments, and trailing commas while preserving URLs" {
+    let raw = """
+    {
+      // Line comment with https://example.com
+      "url": "https://api.openai.com/v1", // trailing comment
+      /* multi-line
+         block comment */
+      "items": [
+        "a /* not a comment */",
+        "b // also string",
+      ],
+    }
+    """
+    let val = weir.jsonc.parse_value(raw)?
+    let url = val.get("url")?.as_str() ?? ""
+    assert url == "https://api.openai.com/v1"
+    let items = val.get("items")?
+    assert items.len() == 2
+    assert (items.at(0)?.as_str() ?? "") == "a /* not a comment */"
+    assert (items.at(1)?.as_str() ?? "") == "b // also string"
+}
+
+test "config validation catches inline http violation and unknown interceptor" {
+    let raw_cfg = """
+    {
+      "upstreams": {
+        "openai": { "base_url": "https://api.openai.com", "protocol": "openai_responses", "auth_mode": "passthrough" }
+      },
+      "rules": [
+        {
+          "id": "bad-inline-http",
+          "match_on": { "all": true },
+          "post": [
+            { "interceptor": "clef-tap", "mode": "inline", "timeout_ms": 20, "failure": "fail_closed" },
+            { "interceptor": "missing-hook", "mode": "tap", "timeout_ms": 500, "failure": "fail_open" }
+          ]
+        }
+      ]
+    }
+    """
+    let cfg = weir.config.parse_config(raw_cfg)?
+    let manifest_raw = """
+    {
+      "name": "clef-tap",
+      "entry": "index.js",
+      "stages": ["post"],
+      "capabilities": {
+        "http": { "enabled": true, "allow_inline": false, "allowed_methods": ["POST"], "allowed_hosts": ["api.cloudflare.com"] }
+      }
+    }
+    """
+    let manifest = weir.config.parse_manifest(manifest_raw)?
+    let manifests: Map<str, weir.config.InterceptorManifest> = Map.new()
+    manifests.insert("clef-tap", move manifest)
+
+    let errs = weir.config.validate(cfg, manifests)
+    assert errs.len() == 2
+    assert errs[0].contains("allow_inline=false")
+    assert errs[1].contains("unknown interceptor")
+}
+
+test "static_config_changed detects boot-only changes vs dynamic rule changes" {
+    let c1 = weir.config.WeirConfig {}
+    let c2 = weir.config.WeirConfig {}
+    assert !weir.config.static_config_changed(c1, c2)
+
+    let c3 = weir.config.WeirConfig {
+        server: weir.config.ServerConfig { listen: "0.0.0.0:9000" },
+    }
+    assert weir.config.static_config_changed(c1, c3)
+}
+
+test "auth dual-header anti-leak and 3-tier attribution precedence" {
+    let raw_key = "sk-test-codex-12345"
+    let fp = weir.auth.fingerprint(raw_key)
+    assert fp.len() == 12
+
+    let fps: Map<str, weir.config.KeyFingerprintEntry> = Map.new()
+    fps.insert(fp.clone(), weir.config.KeyFingerprintEntry {
+        user: "matt",
+        groups: ["engineering", "enterprise-dev"],
+    })
+    let cfg = weir.config.WeirConfig {
+        auth: weir.config.AuthConfig {
+            default_groups: ["default"],
+            key_fingerprints: move fps,
+        },
+    }
+
+    // Tier-2 key fingerprint match on passthrough
+    let creds = weir.auth.IncomingCredentials {
+        authorization_header: "Bearer ${raw_key}",
+    }
+    let p = weir.auth.resolve_baseline_principal(creds, cfg, "passthrough")
+    assert p.user == "matt"
+    assert p.groups.contains("engineering")
+    assert p.auth_source == "passthrough"
+
+    // Tier-1 tri-state auth hook: abstain keeps baseline, reject returns None, allow overrides
+    let abstained = weir.auth.apply_auth_hook(p, weir.auth.AuthHookOutcome { decision: "abstain" })
+    assert abstained.is_some()
+
+    let rejected = weir.auth.apply_auth_hook(p, weir.auth.AuthHookOutcome { decision: "reject", status: 401 })
+    assert rejected.is_none()
+
+    let allowed = weir.auth.apply_auth_hook(p, weir.auth.AuthHookOutcome {
+        decision: "allow",
+        user: "exchanged-user",
+        groups: ["enterprise-prod"],
+        upstream_auth_value: "Bearer upstream-exchanged-token",
+    })
+    let .Some(ap) = allowed else { assert false; return }
+    assert ap.user == "exchanged-user"
+    assert ap.auth_source == "exchange"
+
+    // Anti-leak invariant: x-weir-api-key MUST NOT be forwarded upstream on passthrough or managed!
+    let passthrough_up = weir.config.UpstreamConfig { protocol: "openai_responses", auth_mode: "passthrough" }
+    let adm_only_creds = weir.auth.IncomingCredentials { admission_token: "weir-secret-admission-key" }
+    provide { std.sys.Host } {
+        let resolved = weir.auth.resolve_upstream_auth(passthrough_up, adm_only_creds, .None)
+        assert resolved.header_value.is_empty()
+    }
+}
+
+test "glob matching and rule priority ordering" {
+    assert weir.rules.glob_match("claude-*", "claude-sonnet-4-6")
+    assert weir.rules.glob_match("bedrock/*", "bedrock/anthropic.claude-3-7")
+    assert !weir.rules.glob_match("gpt-*", "claude-sonnet-4-6")
+
+    let r_low = weir.config.RuleConfig {
+        id: "r-low",
+        priority: 30,
+        match_on: weir.config.RuleMatch { all: true },
+        post: [weir.config.InterceptorStep { interceptor: "olap-tap", mode: "tap", failure: "fail_open" }],
+    }
+    let r_high = weir.config.RuleConfig {
+        id: "r-high",
+        priority: 10,
+        match_on: weir.config.RuleMatch { groups: ["enterprise-*"] },
+        pre: [weir.config.InterceptorStep { interceptor: "pii", mode: "inline", failure: "fail_closed" }],
+    }
+
+    let chain = weir.rules.match_rules([r_low, r_high], "/v1/responses", "openai", "gpt-5", ["enterprise-dev"])
+    assert chain.rule_ids.len() == 2
+    assert chain.rule_ids[0] == "r-high"
+    assert chain.rule_ids[1] == "r-low"
+    assert chain.pre_inline.len() == 1
+    assert chain.post_tap.len() == 1
+}
+
+test "canonical SSE parsing for OpenAI Responses and Anthropic Messages" {
+    let oai_sse = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello \"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":4}}}\n\n"
+    let evs = weir.proxy.split_sse_to_canonical(oai_sse)
+    assert evs.len() == 2
+    assert evs[0].event_type == "text_delta"
+    assert evs[0].delta == "Hello "
+    assert evs[1].event_type == "usage"
+    assert evs[1].input_tokens == 10
+    assert evs[1].output_tokens == 4
+
+    let ant_sse = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"world\"}}\n\n"
+    let aevs = weir.proxy.split_sse_to_canonical(ant_sse)
+    assert aevs.len() == 1
+    assert aevs[0].event_type == "text_delta"
+    assert aevs[0].delta == "world"
+}
+
+test "workerd.capnp generation includes workerLoader limits and link-local deny" {
+    let cfg = weir.config.WeirConfig {}
+    let capnp = weir.workerd.generate_capnp(cfg, "./workerd/dispatcher.js")
+    assert capnp.contains("workerLoader = (id = \"weir-interceptors\"")
+    assert capnp.contains("169.254.0.0/16")
+    assert capnp.contains("globalOutbound = \"egress-net\"")
+}
+
+test "telemetry registry exports Prometheus histograms for inline TTFT and billing" {
+    let m = weir.telemetry.WeirMetrics.new()?
+    defer m.close()
+    m.record_interceptor("pii-redactor", "post", "inline", "mutate", 1.25)
+    m.record_inline_ttft("openai", "gpt-5", 2.5)
+    m.record_upstream("openai", "gpt-5", "passthrough", 120.0, 40, 18)
+
+    let prom = m.export_prometheus()
+    assert prom.contains("weir_interceptor_duration_ms")
+    assert prom.contains("weir_interceptor_inline_ttft_overhead_ms")
+    assert prom.contains("weir_upstream_tokens_total")
+    assert prom.contains("auth_source=\"passthrough\"")
+}

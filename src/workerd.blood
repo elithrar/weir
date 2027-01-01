@@ -1,0 +1,230 @@
+namespace weir.workerd
+
+/// Wire descriptor sent to the `workerd` Dispatcher for each matched interceptor.
+@derive(std.Json, Eq, Show)
+pub struct WireInterceptor {
+    pub name: str
+    pub mode: str
+    pub timeout_ms: u64
+    pub failure: str
+    pub holdback_bytes: u64 = 0
+    pub code_sha256: str
+    pub manifest_sha256: str
+    pub code: str
+    pub manifest: weir.config.InterceptorManifest
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AuthDispatchRequest {
+    pub route: str
+    pub upstream: str
+    pub key_fingerprint: str
+    pub authorization_header: str
+    pub admission_token: str
+    pub baseline: weir.auth.Principal
+    pub steps: Vec<WireInterceptor>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct StepTiming {
+    pub id: str
+    pub mode: str
+    pub duration_ms: f64
+    pub outcome: str
+    pub max_batch_ms: f64 = 0.0
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AuthDispatchResponse {
+    pub decision: str = "abstain"
+    pub status: u16 = 403
+    pub reason: str = ""
+    pub user: str = ""
+    pub groups: Vec<str> = []
+    pub upstream_auth_header: str = ""
+    pub upstream_auth_value: str = ""
+    pub timings: Vec<StepTiming> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PreDispatchRequest {
+    pub request: weir.ir.CanonicalRequest
+    pub principal: weir.auth.Principal
+    pub inline_budget_ms: u64
+    pub inline_steps: Vec<WireInterceptor>
+    pub tap_steps: Vec<WireInterceptor>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PreDispatchResponse {
+    pub action: str = "pass" // "pass" | "mutate" | "reject"
+    pub status: u16 = 403
+    pub code: str = ""
+    pub message: str = ""
+    pub mutated_body: str = ""
+    pub mutated_input_text: str = ""
+    pub timings: Vec<StepTiming> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PostStreamDispatchRequest {
+    pub ingress_protocol: str
+    pub upstream: str
+    pub model: str
+    pub principal: weir.auth.Principal
+    pub inline_budget_ms: u64
+    pub inline_steps: Vec<WireInterceptor>
+    pub tap_steps: Vec<WireInterceptor>
+    pub events: Vec<weir.ir.CanonicalEvent>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PostStreamDispatchResponse {
+    pub aborted: bool = false
+    pub abort_status: u16 = 451
+    pub abort_code: str = ""
+    pub abort_message: str = ""
+    pub mutated: bool = false
+    pub events: Vec<weir.ir.CanonicalEvent> = []
+    pub timings: Vec<StepTiming> = []
+}
+
+/// Generates a valid `workerd.capnp` file from Weir's static `WeirConfig`.
+/// Grants `egress-net` ONLY to the trusted Dispatcher/EgressProxy; every Dynamic Worker
+/// gets `globalOutbound: null` or `EgressProxy` per its JSONC manifest.
+pub fn generate_capnp(cfg: weir.config.WeirConfig, dispatcher_path: str) -> str {
+    let allow_list = if cfg.workerd.allow_private {
+        "[\"public\", \"private\"]"
+    } else {
+        "[\"public\"]"
+    }
+
+    let deny_items: Vec<str> = []
+    for cidr in cfg.workerd.deny_cidrs {
+        deny_items.push("\"${cidr}\"")
+    }
+    let deny_joined = std.text.join(deny_items, ", ")
+
+    let sock_addr = if !cfg.server.workerd_socket.is_empty() {
+        "unix:${cfg.server.workerd_socket}"
+    } else {
+        cfg.server.workerd_addr.clone()
+    }
+
+    let mem_mb = cfg.workerd.isolate_memory_mb
+    let out: str = ""
+    out.push("using Workerd = import \"/workerd/workerd.capnp\";\n\n")
+    out.push("const config :Workerd.Config = (\n")
+    out.push("  services = [\n")
+    out.push("    (name = \"dispatcher\", worker = .dispatcherWorker),\n")
+    out.push("    (name = \"egress-net\", network = (\n")
+    out.push("      allow = ${allow_list},\n")
+    out.push("      deny = [${deny_joined}],\n")
+    out.push("    )),\n")
+    out.push("  ],\n")
+    out.push("  sockets = [\n")
+    out.push("    (name = \"ipc\", address = \"${sock_addr}\", http = (), service = \"dispatcher\"),\n")
+    out.push("  ],\n")
+    out.push(");\n\n")
+    out.push("const dispatcherWorker :Workerd.Worker = (\n")
+    out.push("  modules = [(name = \"dispatcher.js\", esModule = embed \"${dispatcher_path}\")],\n")
+    out.push("  compatibilityDate = \"2026-12-01\",\n")
+    out.push("  globalOutbound = \"egress-net\",\n")
+    out.push("  bindings = [\n")
+    out.push("    (name = \"LOADER\", workerLoader = (id = \"weir-interceptors\", limits = (memoryMb = ${mem_mb}))),\n")
+    out.push("  ],\n")
+    out.push(");\n")
+    out
+}
+
+/// Resolves matched steps against the loaded interceptor bundle map.
+pub fn resolve_wire_steps(
+    steps: Vec<weir.config.InterceptorStep>,
+    loaded: Map<str, weir.config.LoadedInterceptor>,
+) -> Vec<WireInterceptor> {
+    let out: Vec<WireInterceptor> = []
+    for step in steps {
+        if loaded.get_view(step.interceptor) is .Some(li) {
+            out.push(WireInterceptor {
+                name: li.name.clone(),
+                mode: step.mode.clone(),
+                timeout_ms: step.timeout_ms,
+                failure: step.failure.clone(),
+                holdback_bytes: step.stream.holdback_bytes,
+                code_sha256: li.code_sha256.clone(),
+                manifest_sha256: li.manifest_sha256.clone(),
+                code: li.code.clone(),
+                manifest: li.manifest.clone(),
+            })
+        }
+    }
+    out
+}
+
+/// Calls `POST http://<workerd_addr>/dispatch/auth` and records built-in OTel/Prometheus timings.
+pub fn dispatch_auth(
+    workerd_addr: str,
+    payload: AuthDispatchRequest,
+    m: weir.telemetry.WeirMetrics,
+) -> AuthDispatchResponse needs { http.Client } fails { http.ClientError, std.json.Bad } {
+    let t0 = std.perf.now_ns()
+    let url = "http://${workerd_addr}/dispatch/auth"
+    let req = http.ClientRequest.post(url).with_json<AuthDispatchRequest>(payload)
+    let resp = http.Client.execute(req)?
+    let elapsed_ms = weir.telemetry.ns_to_ms(std.perf.now_ns() - t0)
+    m.record_ipc("auth", elapsed_ms)
+
+    let body = resp.text()?
+    let parsed = std.json.decode<AuthDispatchResponse>(body)?
+    for t in parsed.timings {
+        m.record_interceptor(t.id, "auth", t.mode, t.outcome, t.duration_ms)
+    }
+    parsed
+}
+
+/// Calls `POST http://<workerd_addr>/dispatch/pre` and records built-in OTel/Prometheus timings.
+pub fn dispatch_pre(
+    workerd_addr: str,
+    payload: PreDispatchRequest,
+    m: weir.telemetry.WeirMetrics,
+) -> PreDispatchResponse needs { http.Client } fails { http.ClientError, std.json.Bad } {
+    let t0 = std.perf.now_ns()
+    let url = "http://${workerd_addr}/dispatch/pre"
+    let req = http.ClientRequest.post(url).with_json<PreDispatchRequest>(payload)
+    let resp = http.Client.execute(req)?
+    let elapsed_ms = weir.telemetry.ns_to_ms(std.perf.now_ns() - t0)
+    m.record_ipc("pre", elapsed_ms)
+
+    let body = resp.text()?
+    let parsed = std.json.decode<PreDispatchResponse>(body)?
+    for t in parsed.timings {
+        m.record_interceptor(t.id, "pre", t.mode, t.outcome, t.duration_ms)
+    }
+    parsed
+}
+
+/// Calls `POST http://<workerd_addr>/dispatch/post-stream` and records per-interceptor + chunk timings.
+pub fn dispatch_post_stream(
+    workerd_addr: str,
+    payload: PostStreamDispatchRequest,
+    upstream: str,
+    m: weir.telemetry.WeirMetrics,
+) -> PostStreamDispatchResponse needs { http.Client } fails { http.ClientError, std.json.Bad } {
+    let t0 = std.perf.now_ns()
+    let url = "http://${workerd_addr}/dispatch/post-stream"
+    let req = http.ClientRequest.post(url).with_json<PostStreamDispatchRequest>(payload)
+    let resp = http.Client.execute(req)?
+    let elapsed_ms = weir.telemetry.ns_to_ms(std.perf.now_ns() - t0)
+    m.record_ipc("post", elapsed_ms)
+
+    let body = resp.text()?
+    let parsed = std.json.decode<PostStreamDispatchResponse>(body)?
+    for t in parsed.timings {
+        m.record_interceptor(t.id, "post", t.mode, t.outcome, t.duration_ms)
+        if t.mode == "inline" && t.max_batch_ms > 0.0 {
+            m.record_chunk_overhead(t.id, upstream, t.max_batch_ms)
+        }
+    }
+    parsed
+}

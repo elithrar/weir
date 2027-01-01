@@ -1,0 +1,398 @@
+namespace weir.auth
+
+/// Resolved caller identity used for rule matching, OTel attribution, and billing.
+@derive(std.Json, Eq, Show)
+pub struct Principal {
+    pub user: str = "anonymous"
+    pub groups: Vec<str> = []
+    pub key_fingerprint: str = ""
+    pub auth_source: str = "passthrough" // "passthrough" | "managed" | "exchange"
+    pub upstream_user_hash: str = ""
+}
+
+/// Tri-state result from an `auth` stage interceptor (LiteLLM-inspired allow/reject/abstain).
+@derive(std.Json, Eq, Show)
+pub struct AuthHookOutcome {
+    pub decision: str = "abstain" // "allow" | "reject" | "abstain"
+    pub status: u16 = 403
+    pub reason: str = ""
+    pub user: str = ""
+    pub groups: Vec<str> = []
+    pub upstream_auth_header: str = ""
+    pub upstream_auth_value: str = ""
+}
+
+/// Extracted credentials from an incoming HTTP request with strict dual-header split.
+pub struct IncomingCredentials {
+    pub admission_token: str = ""      // From `x-weir-api-key` (never forwarded upstream!)
+    pub authorization_header: str = "" // Raw `Authorization` header
+    pub anthropic_api_key: str = ""    // Raw `x-api-key` header
+    pub proxy_user: str = ""           // Only populated if trusted_proxy_headers=true
+    pub proxy_group: str = ""          // Only populated if trusted_proxy_headers=true
+}
+
+/// Upstream credential header to inject (or forward on passthrough).
+@derive(Eq, Show)
+pub struct UpstreamAuth {
+    pub header_name: str = ""
+    pub header_value: str = ""
+    pub auth_source: str = "passthrough"
+}
+
+/// Computes a non-reversible 12-hex-char fingerprint for a credential (`sha256(token)[0..12]`).
+pub fn fingerprint(raw_secret: str) -> str {
+    if raw_secret.is_empty() {
+        return ""
+    }
+    let full = weir.config.sha256_hex(raw_secret)
+    if full.len() >= 12 {
+        full[0..12].clone()
+    } else {
+        full
+    }
+}
+
+/// Computes a full SHA-256 hex digest suitable for `stamp_upstream_user_hash`.
+pub fn full_key_hash(raw_secret: str) -> str {
+    if raw_secret.is_empty() {
+        return ""
+    }
+    weir.config.sha256_hex(raw_secret)
+}
+
+/// Strips `"Bearer "` prefix (case-insensitive) if present.
+pub fn extract_bearer(auth_header: str) -> str {
+    let trimmed = auth_header.trim()
+    if trimmed.len() >= 7 {
+        let prefix = std.text.ascii_lower_str(trimmed[0..7].clone())
+        if prefix == "bearer " {
+            return trimmed[7..trimmed.len()].trim().clone()
+        }
+    }
+    trimmed.clone()
+}
+
+/// Extracts caller credentials from an `http.Request`, enforcing `trusted_proxy_headers`.
+pub fn extract_credentials(
+    req: http.Request,
+    cfg: weir.config.WeirConfig,
+) -> IncomingCredentials {
+    let adm_name = if cfg.auth.admission_header.is_empty() {
+        "x-weir-api-key"
+    } else {
+        cfg.auth.admission_header.clone()
+    }
+    let admission = req.header(adm_name) ?? ""
+    let auth_hdr = req.header("authorization") ?? ""
+    let x_api_key = req.header("x-api-key") ?? ""
+
+    let proxy_user = if cfg.server.trusted_proxy_headers {
+        req.header("x-gateway-user") ?? ""
+    } else {
+        ""
+    }
+    let proxy_group = if cfg.server.trusted_proxy_headers {
+        req.header("x-gateway-group") ?? ""
+    } else {
+        ""
+    }
+
+    IncomingCredentials {
+        admission_token: move admission,
+        authorization_header: move auth_hdr,
+        anthropic_api_key: move x_api_key,
+        proxy_user: move proxy_user,
+        proxy_group: move proxy_group,
+    }
+}
+
+/// Returns the primary raw secret for fingerprinting without exposing it in logs.
+pub fn primary_credential_secret(creds: IncomingCredentials) -> str {
+    if !creds.admission_token.is_empty() {
+        return creds.admission_token.clone()
+    }
+    if !creds.anthropic_api_key.is_empty() {
+        return creds.anthropic_api_key.clone()
+    }
+    if !creds.authorization_header.is_empty() {
+        return extract_bearer(creds.authorization_header)
+    }
+    ""
+}
+
+/// Checks if a bearer token looks like a compact 3-part JWT (`header.payload.sig`).
+pub fn looks_like_jwt(token: str) -> bool {
+    let parts = token.split(".")
+    parts.len() == 3 && !parts[0].is_empty() && !parts[1].is_empty() && !parts[2].is_empty()
+}
+
+/// Decodes JWT payload claims (base64url) to inspect `iss`, `aud`, `sub`, and `groups`
+/// against configured `auth.jwt_issuers` (stateless issuer/audience match).
+pub fn resolve_jwt_principal(
+    token: str,
+    issuers: Vec<weir.config.JwtIssuerConfig>,
+) -> Option<Principal> {
+    if issuers.len() == 0 || !looks_like_jwt(token) {
+        return .None
+    }
+    let parts = token.split(".")
+    let b64_bytes = std.bytes.of_str(parts[1])
+    let raw_bytes: Vec<u8> = std.enc.base64_decode_vec(b64_bytes.view_of(), std.enc.Base64.UrlNoPad) catch {
+        std.Malformed { .. } => return .None
+    }
+    let payload_str = std.text.from_utf8(raw_bytes) catch {
+        std.Malformed { .. } => return .None
+    }
+    let val = std.json.Value.parse(payload_str) catch {
+        std.json.Bad { .. } => return .None
+    }
+
+    let iss = match val.get_view("iss") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    let aud = match val.get_view("aud") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+
+    for cfg in issuers {
+        if cfg.issuer == iss {
+            if !cfg.audience.is_empty() && cfg.audience != aud {
+                continue
+            }
+            let user_key = if cfg.user_claim.is_empty() { "sub" } else { cfg.user_claim.clone() }
+            let user = match val.get_view(user_key) {
+                .Some(v) => v.as_str() ?? "jwt-user"
+                .None => "jwt-user"
+            }
+            let groups: Vec<str> = []
+            let g_key = if cfg.groups_claim.is_empty() { "groups" } else { cfg.groups_claim.clone() }
+            if val.get_view(g_key) is .Some(gv) {
+                if gv.is_array() {
+                    let gn = gv.len()
+                    let gi: u64 = 0
+                    while gi < gn {
+                        if gv.at_view(gi) is .Some(item) {
+                            if item.as_str() is .Some(gs) {
+                                groups.push(move gs)
+                            }
+                        }
+                        gi += 1
+                    }
+                } else if gv.as_str() is .Some(single_g) {
+                    groups.push(move single_g)
+                }
+            }
+            return .Some(Principal {
+                user: move user,
+                groups: move groups,
+                key_fingerprint: fingerprint(token),
+                auth_source: "managed",
+                upstream_user_hash: full_key_hash(token),
+            })
+        }
+    }
+    .None
+}
+
+/// Resolves Tier-2 (JWT / key_fingerprints) and Tier-3 (default_groups) principal
+/// before optional Tier-1 `auth` interceptor enrichment/override.
+pub fn resolve_baseline_principal(
+    creds: IncomingCredentials,
+    cfg: weir.config.WeirConfig,
+    upstream_auth_mode: str,
+) -> Principal {
+    let raw_secret = primary_credential_secret(creds)
+    let fp = fingerprint(raw_secret)
+    let u_hash = full_key_hash(raw_secret)
+
+    // 1. Check stateless JWT issuers if bearer/admission token is a JWT
+    if !raw_secret.is_empty() && cfg.auth.jwt_issuers.len() > 0 {
+        if resolve_jwt_principal(raw_secret, cfg.auth.jwt_issuers) is .Some(jwt_p) {
+            return Principal {
+                user: jwt_p.user.clone(),
+                groups: jwt_p.groups.clone(),
+                key_fingerprint: fp,
+                auth_source: upstream_auth_mode.clone(),
+                upstream_user_hash: u_hash,
+            }
+        }
+    }
+
+    // 2. Check static key_fingerprints map (`sha256(key)[0..12]`)
+    if !fp.is_empty() {
+        if cfg.auth.key_fingerprints.get_view(fp) is .Some(entry) {
+            let gs: Vec<str> = []
+            for g in entry.groups {
+                gs.push(g.clone())
+            }
+            return Principal {
+                user: entry.user.clone(),
+                groups: move gs,
+                key_fingerprint: fp,
+                auth_source: upstream_auth_mode.clone(),
+                upstream_user_hash: u_hash,
+            }
+        }
+    }
+
+    // 3. Trusted proxy header fallback (only populated if trusted_proxy_headers=true)
+    if !creds.proxy_group.is_empty() || !creds.proxy_user.is_empty() {
+        let gs: Vec<str> = []
+        if !creds.proxy_group.is_empty() {
+            gs.push(creds.proxy_group.clone())
+        } else {
+            for g in cfg.auth.default_groups {
+                gs.push(g.clone())
+            }
+        }
+        let u = if !creds.proxy_user.is_empty() { creds.proxy_user.clone() } else { "proxy-user" }
+        return Principal {
+            user: move u,
+            groups: move gs,
+            key_fingerprint: fp,
+            auth_source: upstream_auth_mode.clone(),
+            upstream_user_hash: u_hash,
+        }
+    }
+
+    // 4. Default groups fallback
+    let fallback_groups: Vec<str> = []
+    for g in cfg.auth.default_groups {
+        fallback_groups.push(g.clone())
+    }
+    Principal {
+        user: "anonymous",
+        groups: move fallback_groups,
+        key_fingerprint: fp,
+        auth_source: upstream_auth_mode.clone(),
+        upstream_user_hash: u_hash,
+    }
+}
+
+/// Applies a Tier-1 `auth` interceptor tri-state outcome (`allow` | `reject` | `abstain`).
+/// Returns `.Some(updated_principal)` on allow/abstain, or `.None` on explicit reject.
+pub fn apply_auth_hook(baseline: Principal, hook: AuthHookOutcome) -> Option<Principal> {
+    if hook.decision == "reject" {
+        return .None
+    }
+    if hook.decision == "allow" {
+        let user = if !hook.user.is_empty() { hook.user.clone() } else { baseline.user.clone() }
+        let groups: Vec<str> = if hook.groups.len() > 0 {
+            hook.groups.clone()
+        } else {
+            baseline.groups.clone()
+        }
+        let source = if !hook.upstream_auth_value.is_empty() {
+            "exchange"
+        } else {
+            baseline.auth_source.clone()
+        }
+        return .Some(Principal {
+            user: move user,
+            groups: move groups,
+            key_fingerprint: baseline.key_fingerprint.clone(),
+            auth_source: move source,
+            upstream_user_hash: baseline.upstream_user_hash.clone(),
+        })
+    }
+    // "abstain" -> fall through to baseline principal
+    .Some(baseline.clone())
+}
+
+/// Resolves the exact upstream authentication header while enforcing Weir's anti-leak invariant:
+/// - `x-weir-api-key` admission tokens are NEVER forwarded upstream.
+/// - On `managed` routes, caller's `Authorization` header is NEVER forwarded upstream.
+/// - On `exchange` routes, hook's `upstream_auth_override` takes precedence.
+pub fn resolve_upstream_auth(
+    up: weir.config.UpstreamConfig,
+    creds: IncomingCredentials,
+    hook: Option<AuthHookOutcome>,
+) -> UpstreamAuth needs { std.sys.Env, std.sys.Fs } {
+    // 1. Token exchange override from auth interceptor
+    if hook is .Some(h) {
+        if h.decision == "allow" && !h.upstream_auth_value.is_empty() {
+            let hname = if !h.upstream_auth_header.is_empty() {
+                h.upstream_auth_header.clone()
+            } else if up.protocol == "anthropic_messages" {
+                "x-api-key"
+            } else {
+                "authorization"
+            }
+            return UpstreamAuth {
+                header_name: move hname,
+                header_value: h.upstream_auth_value.clone(),
+                auth_source: "exchange",
+            }
+        }
+    }
+
+    // 2. Pass-through mode: forward ONLY the client's upstream credential (never x-weir-api-key!)
+    if up.auth_mode == "passthrough" {
+        if up.protocol == "anthropic_messages" && !creds.anthropic_api_key.is_empty() {
+            return UpstreamAuth {
+                header_name: "x-api-key",
+                header_value: creds.anthropic_api_key.clone(),
+                auth_source: "passthrough",
+            }
+        }
+        if !creds.authorization_header.is_empty() {
+            return UpstreamAuth {
+                header_name: "authorization",
+                header_value: creds.authorization_header.clone(),
+                auth_source: "passthrough",
+            }
+        }
+        if !creds.anthropic_api_key.is_empty() {
+            return UpstreamAuth {
+                header_name: "x-api-key",
+                header_value: creds.anthropic_api_key.clone(),
+                auth_source: "passthrough",
+            }
+        }
+        return UpstreamAuth { auth_source: "passthrough" }
+    }
+
+    // 3. Managed mode: resolve secret from env:/file: indirection (never forward caller's token!)
+    let secret = resolve_credential_ref(up.credential_ref)
+    if secret.is_empty() {
+        return UpstreamAuth { auth_source: "managed" }
+    }
+    if up.protocol == "anthropic_messages" {
+        return UpstreamAuth {
+            header_name: "x-api-key",
+            header_value: secret,
+            auth_source: "managed",
+        }
+    }
+    if up.protocol == "gemini" {
+        return UpstreamAuth {
+            header_name: "x-goog-api-key",
+            header_value: secret,
+            auth_source: "managed",
+        }
+    }
+    UpstreamAuth {
+        header_name: "authorization",
+        header_value: "Bearer ${secret}",
+        auth_source: "managed",
+    }
+}
+
+/// Resolves `env:VAR` or `file:/path` secret references out-of-band.
+pub fn resolve_credential_ref(cred_ref: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if cred_ref.starts_with("env:") {
+        let var_name = cred_ref[4..cred_ref.len()].clone()
+        return std.sys.Env.var(var_name) ?? ""
+    }
+    if cred_ref.starts_with("file:") {
+        let path = cred_ref[5..cred_ref.len()].clone()
+        let content = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => return ""
+            std.Malformed { .. } => return ""
+        }
+        return content.trim().clone()
+    }
+    ""
+}

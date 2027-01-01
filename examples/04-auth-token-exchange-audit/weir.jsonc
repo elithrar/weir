@@ -1,0 +1,51 @@
+{
+  "server": {
+    "listen": "127.0.0.1:8787",
+    "workerd_addr": "127.0.0.1:18787",
+    "interceptors_dir": "./interceptors",
+    "trusted_proxy_headers": false,
+    "inline_budget_ms": 150
+  },
+  "workerd": {
+    "dispatcher_path": "../../workerd/dispatcher.js",
+    "allow_private": false,
+    "isolate_memory_mb": 64
+  },
+  "auth": {
+    "admission_header": "x-weir-api-key",
+    "default_groups": ["default"],
+    // Stateless OIDC / JWKS / SPIFFE issuer matching (keep config minimal)
+    "jwt_issuers": [
+      {
+        "issuer": "https://accounts.example.com",
+        "audience": "weir-gateway",
+        "groups_claim": "groups",
+        "user_claim": "sub",
+        "fail_closed": true
+      }
+    ]
+  },
+  "upstreams": {
+    "openai": {
+      "base_url": "https://api.openai.com",
+      "protocol": "openai_responses",
+      "auth_mode": "exchange",
+      "stamp_upstream_user_hash": true // Stamps sha256(key) as upstream `user` for audit correlation
+    }
+  },
+  "rules": [
+    {
+      "id": "audit-and-token-exchange",
+      "priority": 10,
+      "match_on": { "routes": ["/v1/responses", "/v1/messages"] },
+      "auth": [
+        {
+          "interceptor": "audit-token-exchange",
+          "mode": "inline",
+          "timeout_ms": 50,
+          "failure": "fail_closed"
+        }
+      ]
+    }
+  ]
+}

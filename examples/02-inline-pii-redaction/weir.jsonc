@@ -1,0 +1,56 @@
+{
+  "server": {
+    "listen": "127.0.0.1:8787",
+    "workerd_addr": "127.0.0.1:18787",
+    "interceptors_dir": "./interceptors",
+    "inline_budget_ms": 120
+  },
+  "workerd": {
+    "dispatcher_path": "../../workerd/dispatcher.js",
+    "allow_private": false,
+    "isolate_memory_mb": 64
+  },
+  "upstreams": {
+    "openai": {
+      "base_url": "https://api.openai.com",
+      "protocol": "openai_responses",
+      "auth_mode": "passthrough"
+    },
+    "anthropic": {
+      "base_url": "https://api.anthropic.com",
+      "protocol": "anthropic_messages",
+      "auth_mode": "passthrough"
+    }
+  },
+  "model_routes": [
+    { "pattern": "gpt-*", "upstream": "openai" },
+    { "pattern": "claude-*", "upstream": "anthropic" }
+  ],
+  "rules": [
+    {
+      "id": "pii-inline-guard",
+      "priority": 10,
+      "match_on": { "all": true },
+      "pre": [
+        {
+          "interceptor": "pii-redactor",
+          "mode": "inline",
+          "timeout_ms": 25,
+          "failure": "fail_closed"
+        }
+      ],
+      "post": [
+        {
+          "interceptor": "pii-redactor",
+          "mode": "inline",
+          "timeout_ms": 25,
+          "failure": "fail_closed",
+          "stream": {
+            "coalesce_ms": 15,
+            "holdback_bytes": 64 // Catches SSNs/keys split across SSE chunks
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "name": "audit-token-exchange",
+  "entry": "index.js",
+  "stages": ["auth"],
+  "capabilities": {
+    "telemetry": {
+      "logs": true,
+      "otel": true,
+      "max_custom_metrics": 4
+    },
+    "mutate": true,
+    "http": { "enabled": false },
+    "crypto": {
+      "enabled": true,
+      // Keyless WebCrypto stays fast in-isolate; secret HMAC keys stay host-side in env.CRYPTO!
+      "webcrypto_keyless": true,
+      "keys": ["audit-hmac-v1"]
+    }
+  }
+}

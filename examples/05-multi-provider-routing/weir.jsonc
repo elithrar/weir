@@ -1,0 +1,75 @@
+{
+  "server": {
+    "listen": "127.0.0.1:8787",
+    "workerd_addr": "127.0.0.1:18787",
+    "interceptors_dir": "./interceptors",
+    "inline_budget_ms": 150
+  },
+  "workerd": {
+    "dispatcher_path": "../../workerd/dispatcher.js",
+    "allow_private": false,
+    "isolate_memory_mb": 64
+  },
+  // Point Codex CLI (/v1/responses) at Weir and route by model name across 6 providers
+  "upstreams": {
+    "openai": {
+      "base_url": "https://api.openai.com",
+      "protocol": "openai_responses",
+      "auth_mode": "passthrough"
+    },
+    "anthropic": {
+      "base_url": "https://api.anthropic.com",
+      "protocol": "anthropic_messages",
+      "auth_mode": "managed",
+      "credential_ref": "env:ANTHROPIC_API_KEY"
+    },
+    "gemini": {
+      "base_url": "https://generativelanguage.googleapis.com",
+      "protocol": "gemini",
+      "auth_mode": "managed",
+      "credential_ref": "env:GEMINI_API_KEY"
+    },
+    "vertex_garden": {
+      "base_url": "https://us-central1-aiplatform.googleapis.com",
+      "protocol": "vertex_model_garden",
+      "auth_mode": "managed",
+      "credential_ref": "file:/run/secrets/gcp_oauth_token"
+    },
+    "bedrock": {
+      "base_url": "https://bedrock-runtime.us-east-1.amazonaws.com",
+      "region": "us-east-1",
+      "protocol": "bedrock_converse",
+      "auth_mode": "managed",
+      "credential_ref": "env:BEDROCK_BEARER_TOKEN"
+    },
+    "opencode": {
+      "base_url": "https://opencode.ai/zen",
+      "protocol": "opencode",
+      "auth_mode": "passthrough"
+    }
+  },
+  "model_routes": [
+    { "pattern": "gpt-*", "upstream": "openai" },
+    { "pattern": "o3*", "upstream": "openai" },
+    { "pattern": "claude-*", "upstream": "anthropic" },
+    { "pattern": "gemini-*", "upstream": "gemini" },
+    { "pattern": "vertex/*", "upstream": "vertex_garden", "strip_prefix": "vertex/" },
+    { "pattern": "bedrock/*", "upstream": "bedrock", "strip_prefix": "bedrock/" },
+    { "pattern": "opencode/*", "upstream": "opencode", "strip_prefix": "opencode/" }
+  ],
+  "rules": [
+    {
+      "id": "provider-usage-tap",
+      "priority": 10,
+      "match_on": { "all": true },
+      "post": [
+        {
+          "interceptor": "provider-usage-tap",
+          "mode": "tap",
+          "timeout_ms": 500,
+          "failure": "fail_open"
+        }
+      ]
+    }
+  ]
+}

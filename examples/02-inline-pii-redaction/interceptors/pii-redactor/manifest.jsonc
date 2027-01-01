@@ -1,0 +1,24 @@
+{
+  "name": "pii-redactor",
+  "entry": "index.js",
+  "stages": ["pre", "post"],
+  "capabilities": {
+    "telemetry": {
+      "logs": true,
+      "otel": true,
+      "max_custom_metrics": 4
+    },
+    "mutate": true,
+    "http": {
+      // Network-blind: workerd sets globalOutbound = null
+      "enabled": false
+    },
+    "crypto": {
+      "enabled": false
+    }
+  },
+  "limits": {
+    "max_memory_mb": 32,
+    "cpu_warn_ms": 5
+  }
+}
