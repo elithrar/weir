@@ -323,9 +323,9 @@ ANTHROPIC_API_BASE=http://127.0.0.1:8787 aider --model claude-sonnet-4-6`;
     <p class="osc-kicker">a self-hosted LLM gateway with dynamic code execution</p>
     <h1>How Weir works</h1>
     <p class="osc-lead">
-      Weir is a self-hosted LLM gateway written in Blood that runs hot-reloadable JS/TS interceptors
-      in workerd isolates. Keep your existing client credentials and add redaction, auth, or async
-      taps without rebuilding the proxy.
+      Most self-hosted LLM gateways make you pick between rigid built-in plugins or running custom
+      code inside the proxy itself. Weir runs hot-reloadable JS/TS interceptors in isolated workerd
+      sandboxes, while keeping your existing client credentials and streaming APIs intact.
     </p>
   </header>
 
@@ -335,8 +335,8 @@ ANTHROPIC_API_BASE=http://127.0.0.1:8787 aider --model claude-sonnet-4-6`;
       <h2>1. Request Lifecycle</h2>
     </div>
     <p>
-      Blood owns ingress, auth, JSONC routing, and metrics. When a rule matches, Blood makes one
-      local IPC hop per stage to workerd.
+      A native Blood binary owns ingress, routing, and metrics. Matched requests fan out into
+      inline interceptors and async taps.
     </p>
 
     <div class="osc-flow-panel">
@@ -407,26 +407,28 @@ ANTHROPIC_API_BASE=http://127.0.0.1:8787 aider --model claude-sonnet-4-6`;
     </div>
 
     <ul class="osc-list">
-      <li>Zero-loss pass-through: raw JSON and SSE pass untouched unless an inline hook mutates them, keeping prompt caching and beta headers intact.</li>
-      <li>Dual-header auth: <code>x-weir-api-key</code> is always stripped before upstream dispatch. Managed routes never forward caller auth headers.</li>
-      <li>Inline vs. tap: inline hooks run synchronously under a strict latency budget. Tap hooks fork via <code>ctx.waitUntil()</code> with zero TTFT hit.</li>
-      <li>Managed workerd: <code>weir serve</code> supervises a local workerd process for you, or pass <code>--workerd-external</code> if you already run a sidecar.</li>
+      <li>Inline interceptors (blocking): inspect, mutate, or reject auth, pre-inference, or streaming post-inference traffic under a hard latency budget.</li>
+      <li>Taps (non-blocking): fork out-of-band via <code>ctx.waitUntil()</code> with zero TTFT impact for logging, OLAP exports, or classifier models.</li>
+      <li>Stackable pipelines: chain multiple inline interceptors in priority order and fan out to multiple taps on the same request, scoped by user, group, or model.</li>
+      <li>Zero-loss pass-through: unmodified traffic passes raw JSON and SSE straight through, keeping your existing credentials, prompt caching, and beta headers intact.</li>
     </ul>
   </section>
 
   <!-- 2. DYNAMIC CODE EXECUTION -->
   <section class="osc-section" id="dynamic-code">
     <div class="osc-section-head">
-      <h2>2. Dynamic Code &amp; Isolation</h2>
+      <h2>2. Isolated, Hot-Swappable Interceptors</h2>
     </div>
     <p>
-      Each interceptor in <code>interceptors/&lt;name&gt;/</code> pairs a JS/TS module with a JSONC
-      capability manifest.
+      Dynamic interceptors are Weir's core feature. Each hook runs in its own memory-capped V8
+      sandbox inside workerd and hot-swaps in milliseconds when you edit it, with no proxy restarts
+      and no dropped streams.
     </p>
     <ul class="osc-list">
-      <li>Blood hashes <code>(code, manifest, secrets)</code> as the <code>WorkerLoader</code> cache key.</li>
-      <li>Saving a file warms a fresh V8 isolate in ~1–5 ms while in-flight SSE streams finish on the previous version.</li>
-      <li>Capabilities default to off and are enforced outside the isolate:</li>
+      <li>Built for untrusted code: the sandbox isolates hooks from the gateway and from each other. A bad script cannot crash Weir, stall inference indefinitely, or read host credentials.</li>
+      <li>Authors separate from ops: security, ML, or product teams can write and iterate on interceptors independently from the platform team running the gateway.</li>
+      <li>Fast hot-swaps: Blood hashes <code>(code, manifest, secrets)</code> into a <code>WorkerLoader</code> cache key, warming a fresh isolate in ~1–5 ms while active SSE streams finish on the previous version.</li>
+      <li>Default-deny manifests: every interceptor in <code>interceptors/&lt;name&gt;/</code> declares the exact capabilities it needs, enforced outside the isolate:</li>
     </ul>
 
     <div class="osc-table-wrap">
@@ -472,8 +474,8 @@ ANTHROPIC_API_BASE=http://127.0.0.1:8787 aider --model claude-sonnet-4-6`;
     <p>Everything is JSONC. No YAML, no TOML, no indentation-induced outages.</p>
     <ul class="osc-list">
       <li>Static boot settings: <code>server.listen</code>, <code>workerd.*</code> CIDR denies, and <code>telemetry.*</code>.</li>
-      <li>Hot-reloaded atomically: upstreams, <code>model_routes</code>, auth fingerprints, rules, and interceptor code.</li>
-      <li>Run <code>weir check --config weir.jsonc</code> in CI to catch bad rules or manifest mismatches before deploy.</li>
+      <li>Atomic hot-reloads: upstreams, <code>model_routes</code>, rules, and interceptor code swap live. Bad edits keep the last-known-good config running instead of paging you at 2 a.m.</li>
+      <li>Offline CI checks: <code>weir check --config weir.jsonc</code> validates rules against manifests before deploy, including blocking tap-only scripts from inline stages.</li>
     </ul>
 
     <details class="osc-disclosure" open>
@@ -514,9 +516,14 @@ ANTHROPIC_API_BASE=http://127.0.0.1:8787 aider --model claude-sonnet-4-6`;
       <h2>4. Writing Interceptors (TypeScript)</h2>
     </div>
     <p>
-      Hooks see normalized <code>CanonicalRequest</code> and <code>CanonicalEvent</code> streams, so
-      one script works across OpenAI, Anthropic, Gemini, Bedrock, and OpenCode.
+      Write a hook once against normalized <code>CanonicalRequest</code> and
+      <code>CanonicalEvent</code> streams. It works identically across OpenAI Responses, Anthropic
+      Messages, Gemini, Vertex, Bedrock, and OpenCode, even when translating across providers.
     </p>
+    <ul class="osc-list">
+      <li>Streaming post hooks get a configurable sliding holdback window (64 bytes below) so secrets split across SSE chunks never slip through.</li>
+      <li>Auth hooks are tri-state: <code>ctx.allow()</code>, <code>ctx.deny()</code> (hard reject, never falls back), or <code>ctx.abstain()</code>.</li>
+    </ul>
 
     <details class="osc-disclosure">
       <summary>
@@ -574,7 +581,11 @@ ANTHROPIC_API_BASE=http://127.0.0.1:8787 aider --model claude-sonnet-4-6`;
     </div>
     <p>
       Start <code>weir serve --config ./weir.jsonc</code> and point your client at
-      <code>http://127.0.0.1:8787</code>. Your existing upstream keys keep working.
+      <code>http://127.0.0.1:8787</code>. Your existing upstream keys keep working out of the box.
+    </p>
+    <p>
+      Need gateway-level identity alongside pass-through? Send <code>x-weir-api-key</code> and Weir
+      strips it before calling the upstream.
     </p>
 
     <div class="osc-tabs-wrap" data-osc-tabs>
@@ -631,7 +642,9 @@ ANTHROPIC_API_BASE=http://127.0.0.1:8787 aider --model claude-sonnet-4-6`;
       <h2>6. Built-In OTel Metrics (<code>/metrics</code>)</h2>
     </div>
     <p>
-      Blood wraps every hook automatically, so a slow inline script has nowhere to hide:
+      Blood wraps every hook automatically, so a slow inline script has nowhere to hide. Token
+      counters split by <code>auth_source</code> so billing stays accurate even on pass-through
+      routes:
     </p>
 
     <div class="osc-table-wrap">
