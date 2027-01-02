@@ -1,6 +1,7 @@
+import { defineConfig } from "cf/config";
+
 // Cloudflare Workers Static Assets configuration for weir-docs.
-// Uses `cf` CLI conventions matching elithrar/oscilloscope.
-export default {
+export default defineConfig({
   worker: {
     name: "weir-docs",
     compatibilityDate: "2027-01-01",
@@ -12,4 +13,4 @@ export default {
       traces: { enabled: true },
     },
   },
-};
+});

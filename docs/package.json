@@ -14,5 +14,8 @@
     "@pierre/diffs": "^1.7.3",
     "astro": "^5.16.0",
     "oscilloscope": "file:vendor/oscilloscope"
+  },
+  "devDependencies": {
+    "cf": "^1.4.0"
   }
 }
