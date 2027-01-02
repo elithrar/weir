@@ -29,16 +29,28 @@ function redactString(input) {
   return s;
 }
 
+const MAX_REDACT_STRING_CHARS = 4096;
+const MAX_REDACT_ENTRIES = 64;
+const FORBIDDEN_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 function redactValue(val, depth = 0) {
   if (val === null || val === undefined) return val;
-  if (typeof val === "string") return redactString(val);
+  if (typeof val === "string") {
+    const clipped = val.length > MAX_REDACT_STRING_CHARS ? `${val.slice(0, MAX_REDACT_STRING_CHARS)}...[TRUNCATED]` : val;
+    return redactString(clipped);
+  }
   if (typeof val !== "object") return val;
   if (depth > 6) return "[TRUNCATED]";
   if (Array.isArray(val)) {
-    return val.map((item) => redactValue(item, depth + 1));
+    return val.slice(0, MAX_REDACT_ENTRIES).map((item) => redactValue(item, depth + 1));
   }
-  const out = {};
+  // Null-prototype map prevents untrusted JSON keys like "__proto__" from mutating prototypes.
+  const out = Object.create(null);
+  let count = 0;
   for (const [k, v] of Object.entries(val)) {
+    if (count >= MAX_REDACT_ENTRIES) break;
+    if (FORBIDDEN_PROTO_KEYS.has(k)) continue;
+    count += 1;
     const lk = k.toLowerCase();
     if (!SAFE_LOG_KEYS.has(lk) && SENSITIVE_KEY_RE.test(lk)) {
       out[k] = "[REDACTED]";
@@ -50,8 +62,11 @@ function redactValue(val, depth = 0) {
 }
 
 // Strict per-invocation budget tracking keyed by a unique invocationId (UUID).
-// Prevents concurrent invocations or timed-out zombie tasks from sharing or stealing budgets.
+// Prevents concurrent invocations or timed-out zombie tasks from sharing, stealing, or flooding host bindings.
 const invocationBudgets = new Map();
+const DEFAULT_MAX_LOGS_PER_INVOCATION = 32;
+const DEFAULT_MAX_ATTRS_PER_INVOCATION = 32;
+const DEFAULT_MAX_CRYPTO_OPS_PER_INVOCATION = 32;
 
 function normalizeBudgetLimit(raw, fallback) {
   if (raw === undefined || raw === null) return fallback;
@@ -63,6 +78,9 @@ function beginInvocationBudget(invocationId, maxEgress, maxMetrics) {
   invocationBudgets.set(invocationId, {
     egressRemaining: maxEgress,
     metricsRemaining: maxMetrics,
+    logsRemaining: DEFAULT_MAX_LOGS_PER_INVOCATION,
+    attrsRemaining: DEFAULT_MAX_ATTRS_PER_INVOCATION,
+    cryptoRemaining: DEFAULT_MAX_CRYPTO_OPS_PER_INVOCATION,
   });
 }
 
@@ -81,6 +99,27 @@ function consumeMetricBudget(invocationId) {
   const entry = invocationBudgets.get(invocationId);
   if (!entry || entry.metricsRemaining <= 0) return false;
   entry.metricsRemaining -= 1;
+  return true;
+}
+
+function consumeLogBudget(invocationId) {
+  const entry = invocationBudgets.get(invocationId);
+  if (!entry || entry.logsRemaining <= 0) return false;
+  entry.logsRemaining -= 1;
+  return true;
+}
+
+function consumeAttrBudget(invocationId) {
+  const entry = invocationBudgets.get(invocationId);
+  if (!entry || entry.attrsRemaining <= 0) return false;
+  entry.attrsRemaining -= 1;
+  return true;
+}
+
+function consumeCryptoBudget(invocationId) {
+  const entry = invocationBudgets.get(invocationId);
+  if (!entry || entry.cryptoRemaining <= 0) return false;
+  entry.cryptoRemaining -= 1;
   return true;
 }
 
@@ -158,13 +197,39 @@ async function sha256Hex(bytes) {
 }
 
 // Bounded SHA-256-verified cache of raw `.wasm` module binaries populated via `POST /bundles`.
-// Always hands out `.slice()` copies so module transfer/compilation can never detach cached buffers.
+// Enforces BOTH entry count (64) and total byte cap (64 MiB) so cached bundles cannot OOM the dispatcher.
+// Always hands out fresh `.slice()` / clamped copies so buffer transfer can never detach cached entries.
 const MAX_WASM_BUNDLE_BYTES = 8 * 1024 * 1024;
 const MAX_WASM_BUNDLE_ENTRIES = 64;
+const MAX_WASM_BUNDLE_TOTAL_BYTES = 64 * 1024 * 1024;
 const HARD_MAX_WASM_PAGES = 512;
+const MAX_WASM_TYPES = 10_000;
+const MAX_WASM_IMPORTS = 256;
+const MAX_WASM_FUNCTIONS = 20_000;
+const MAX_WASM_TABLES = 8;
+const MAX_WASM_TABLE_INIT_ELEMS = 16_384;
+const MAX_WASM_TABLE_MAX_ELEMS = 65_536;
+const MAX_WASM_GLOBALS = 4_096;
+const MAX_WASM_EXPORTS = 4_096;
+const MAX_WASM_SEGMENTS = 10_000;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const SAFE_HYBRID_WASM_RE = /^[A-Za-z0-9._/-]+\.wasm$/;
 const RESERVED_WORKER_MODULES = new Set(["__lockdown.js", "__bootstrap.js", "interceptor.js"]);
+const PURE_WASM_ALLOWED_IMPORTS = new Set([
+  "weir_input_len",
+  "weir_get_input",
+  "weir_set_result",
+  "weir_telemetry_log",
+  "weir_telemetry_metric",
+  "weir_telemetry_set_attr",
+  "weir_crypto_hmac",
+  "weir_crypto_verify",
+  "weir_crypto_tokenize",
+  "weir_http_fetch",
+]);
+const wasmTextDecoder = new TextDecoder("utf-8", { fatal: true });
 const wasmBundles = new Map();
+let wasmBundleTotalBytes = 0;
 
 function readLebU32(bytes, state) {
   let result = 0;
@@ -180,17 +245,59 @@ function readLebU32(bytes, state) {
   return -1;
 }
 
-function skipWasmName(bytes, state) {
+function encodeUleb32(value) {
+  let n = value >>> 0;
+  const out = [];
+  do {
+    let b = n & 0x7f;
+    n >>>= 7;
+    if (n !== 0) b |= 0x80;
+    out.push(b);
+  } while (n !== 0);
+  return out;
+}
+
+function readWasmName(bytes, state) {
   const n = readLebU32(bytes, state);
-  if (n < 0 || n > bytes.byteLength - state.pos) return false;
+  if (n < 0 || n > bytes.byteLength - state.pos) return null;
+  const slice = bytes.subarray(state.pos, state.pos + n);
   state.pos += n;
-  return true;
+  try {
+    return wasmTextDecoder.decode(slice);
+  } catch {
+    return null;
+  }
+}
+
+function validateTableLimits(sec, st) {
+  if (st.pos >= sec.byteLength) return { ok: false, error: "invalid_wasm_table" };
+  const flags = sec[st.pos++];
+  if ((flags & 0x04) !== 0) return { ok: false, error: "wasm_table64_forbidden" };
+  if (flags !== 0x00 && flags !== 0x01) return { ok: false, error: "invalid_wasm_table" };
+  const init = readLebU32(sec, st);
+  if (init < 0 || init > MAX_WASM_TABLE_INIT_ELEMS) return { ok: false, error: "wasm_table_limit_exceeded" };
+  if (flags === 0x01) {
+    const maxElems = readLebU32(sec, st);
+    if (maxElems < init || maxElems > MAX_WASM_TABLE_MAX_ELEMS) {
+      return { ok: false, error: "wasm_table_limit_exceeded" };
+    }
+  }
+  return { ok: true };
+}
+
+function sectionOrderRank(sectionId) {
+  if (sectionId === 12) return 10; // DataCount precedes Code
+  if (sectionId === 10) return 11; // Code
+  if (sectionId === 11) return 12; // Data
+  if (sectionId === 13) return 6;  // Tag sits after Memory (5) / before Global (6)
+  if (sectionId >= 6 && sectionId <= 9) return sectionId + 1;
+  return sectionId;
 }
 
 /**
- * Defense-in-depth Wasm binary & Memory-section validator inside `workerd` (`POST /bundles`):
- * mirrors `src/wasm.blood` so even a direct IPC upload cannot cache a memory bomb,
- * shared memory (threads/SharedArrayBuffer), memory64, multi-memory, or imported memory.
+ * Defense-in-depth Wasm binary, Table, Start, Compilation-Bomb, and Memory-section validator
+ * inside `workerd` (`POST /bundles`): mirrors `src/wasm.blood` and records Section 5 byte
+ * offsets so `clampWasmMemoryMax` can enforce an engine-level V8 `WebAssembly.Memory` ceiling.
  */
 function validateWasmBinaryBytes(bytes) {
   if (bytes.byteLength < 8 || bytes.byteLength > MAX_WASM_BUNDLE_BYTES) {
@@ -211,49 +318,68 @@ function validateWasmBinaryBytes(bytes) {
 
   let initialPages = 0;
   let maxPages = null;
+  let memSection = null;
+  let pureImportsValid = true;
   let seenMask = 0;
+  let lastOrderRank = 0;
+  let declaredFuncCount = null;
   const top = { pos: 8 };
 
   while (top.pos < bytes.byteLength) {
+    const sectionStart = top.pos;
     const sectionId = bytes[top.pos++];
     if (sectionId > 13) return { ok: false, error: "invalid_wasm_section" };
     if (sectionId !== 0) {
       const bit = 1 << sectionId;
       if ((seenMask & bit) !== 0) return { ok: false, error: "duplicate_wasm_section" };
       seenMask |= bit;
+      const rank = sectionOrderRank(sectionId);
+      if (rank <= lastOrderRank) return { ok: false, error: "out_of_order_wasm_section" };
+      lastOrderRank = rank;
     }
     const sectionLen = readLebU32(bytes, top);
     if (sectionLen < 0 || sectionLen > bytes.byteLength - top.pos) {
       return { ok: false, error: "truncated_wasm_section" };
     }
-    const sec = bytes.subarray(top.pos, top.pos + sectionLen);
-    top.pos += sectionLen;
+    const sectionEnd = top.pos + sectionLen;
+    const sec = bytes.subarray(top.pos, sectionEnd);
+    top.pos = sectionEnd;
 
-    if (sectionId === 2) {
-      // Import section: forbid imported memories (kind 0x02).
+    if (sectionId === 1) {
       const st = { pos: 0 };
       const count = readLebU32(sec, st);
-      if (count < 0) return { ok: false, error: "invalid_wasm_imports" };
+      if (count < 0 || count > MAX_WASM_TYPES) return { ok: false, error: "wasm_type_limit_exceeded" };
+    } else if (sectionId === 2) {
+      // Import section: forbid imported memories (kind 0x02) and enforce table/import caps.
+      const st = { pos: 0 };
+      const count = readLebU32(sec, st);
+      if (count < 0 || count > MAX_WASM_IMPORTS) return { ok: false, error: "invalid_wasm_imports" };
       for (let i = 0; i < count; i += 1) {
-        if (!skipWasmName(sec, st) || !skipWasmName(sec, st) || st.pos >= sec.byteLength) {
+        const modName = readWasmName(sec, st);
+        const fieldName = readWasmName(sec, st);
+        if (modName === null || fieldName === null || st.pos >= sec.byteLength) {
           return { ok: false, error: "invalid_wasm_imports" };
         }
         const kind = sec[st.pos++];
         if (kind === 0x00) {
           if (readLebU32(sec, st) < 0) return { ok: false, error: "invalid_wasm_imports" };
+          if (modName !== "env" || !PURE_WASM_ALLOWED_IMPORTS.has(fieldName)) {
+            pureImportsValid = false;
+          }
         } else if (kind === 0x01) {
-          if (st.pos + 2 > sec.byteLength) return { ok: false, error: "invalid_wasm_imports" };
+          pureImportsValid = false;
+          if (st.pos >= sec.byteLength) return { ok: false, error: "invalid_wasm_imports" };
           st.pos += 1; // elemtype
-          const flags = sec[st.pos++];
-          if (flags !== 0x00 && flags !== 0x01) return { ok: false, error: "invalid_wasm_imports" };
-          if (readLebU32(sec, st) < 0) return { ok: false, error: "invalid_wasm_imports" };
-          if (flags === 0x01 && readLebU32(sec, st) < 0) return { ok: false, error: "invalid_wasm_imports" };
+          const tblCheck = validateTableLimits(sec, st);
+          if (!tblCheck.ok) return tblCheck;
         } else if (kind === 0x02) {
           return { ok: false, error: "wasm_imported_memory_forbidden" };
         } else if (kind === 0x03) {
+          pureImportsValid = false;
           if (st.pos + 2 > sec.byteLength) return { ok: false, error: "invalid_wasm_imports" };
           st.pos += 2;
         } else if (kind === 0x04) {
+          pureImportsValid = false;
           if (st.pos >= sec.byteLength) return { ok: false, error: "invalid_wasm_imports" };
           st.pos += 1;
           if (readLebU32(sec, st) < 0) return { ok: false, error: "invalid_wasm_imports" };
@@ -262,6 +388,24 @@ function validateWasmBinaryBytes(bytes) {
         }
       }
       if (st.pos !== sec.byteLength) return { ok: false, error: "invalid_wasm_imports" };
+    } else if (sectionId === 3) {
+      const st = { pos: 0 };
+      const count = readLebU32(sec, st);
+      if (count < 0 || count > MAX_WASM_FUNCTIONS) return { ok: false, error: "wasm_function_limit_exceeded" };
+      declaredFuncCount = count;
+    } else if (sectionId === 4) {
+      // Table section: prevent table-allocation OOM bombs and table64 bugs.
+      const st = { pos: 0 };
+      const count = readLebU32(sec, st);
+      if (count < 0 || count > MAX_WASM_TABLES) return { ok: false, error: "wasm_table_limit_exceeded" };
+      for (let i = 0; i < count; i += 1) {
+        if (st.pos >= sec.byteLength) return { ok: false, error: "invalid_wasm_table" };
+        const first = sec[st.pos++];
+        if (first === 0x40) return { ok: false, error: "wasm_table_init_expr_forbidden" };
+        const tblCheck = validateTableLimits(sec, st);
+        if (!tblCheck.ok) return tblCheck;
+      }
+      if (st.pos !== sec.byteLength) return { ok: false, error: "invalid_wasm_table" };
     } else if (sectionId === 5) {
       // Memory section: single unshared 32-bit memory within HARD_MAX_WASM_PAGES.
       const st = { pos: 0 };
@@ -286,12 +430,56 @@ function validateWasmBinaryBytes(bytes) {
           }
           maxPages = declaredMax;
         }
+        memSection = { start: sectionStart, end: sectionEnd, initialPages: init, maxPages };
       }
       if (st.pos !== sec.byteLength) return { ok: false, error: "invalid_wasm_memory" };
+    } else if (sectionId === 6) {
+      const st = { pos: 0 };
+      const count = readLebU32(sec, st);
+      if (count < 0 || count > MAX_WASM_GLOBALS) return { ok: false, error: "wasm_global_limit_exceeded" };
+    } else if (sectionId === 7) {
+      const st = { pos: 0 };
+      const count = readLebU32(sec, st);
+      if (count < 0 || count > MAX_WASM_EXPORTS) return { ok: false, error: "wasm_export_limit_exceeded" };
+    } else if (sectionId === 8) {
+      return { ok: false, error: "wasm_start_section_forbidden" };
+    } else if (sectionId === 9 || sectionId === 11) {
+      const st = { pos: 0 };
+      const count = readLebU32(sec, st);
+      if (count < 0 || count > MAX_WASM_SEGMENTS) return { ok: false, error: "wasm_segment_limit_exceeded" };
+    } else if (sectionId === 10) {
+      const st = { pos: 0 };
+      const count = readLebU32(sec, st);
+      if (count < 0 || count > MAX_WASM_FUNCTIONS) return { ok: false, error: "wasm_function_limit_exceeded" };
+      if (declaredFuncCount !== null && declaredFuncCount !== count) {
+        return { ok: false, error: "wasm_code_count_mismatch" };
+      }
     }
   }
 
-  return { ok: true, initialPages, maxPages };
+  return { ok: true, initialPages, maxPages, memSection, pureImportsValid };
+}
+
+/**
+ * Produces a fresh Wasm byte copy with Section 5's `max` pages clamped to `limitPages`
+ * whenever the module omitted a declared maximum (`flags = 0x00`). Because Section 5 is
+ * self-contained and no indices/offsets depend on its byte length, this enforces a native
+ * V8 C++ `WebAssembly.Memory` ceiling BEFORE `memory.grow()` allocates a single page.
+ */
+function clampWasmMemoryMax(entry, limitPages) {
+  const ms = entry.memSection;
+  if (!ms || ms.maxPages !== null) {
+    return entry.bytes.slice();
+  }
+  const body = [0x01, 0x01, ...encodeUleb32(ms.initialPages), ...encodeUleb32(limitPages)];
+  const newSection = new Uint8Array([0x05, ...encodeUleb32(body.length), ...body]);
+  const prefixLen = ms.start;
+  const suffixLen = entry.bytes.byteLength - ms.end;
+  const out = new Uint8Array(prefixLen + newSection.byteLength + suffixLen);
+  out.set(entry.bytes.subarray(0, prefixLen), 0);
+  out.set(newSection, prefixLen);
+  out.set(entry.bytes.subarray(ms.end), prefixLen + newSection.byteLength);
+  return out;
 }
 
 function getWasmBundleEntry(sha256) {
@@ -304,13 +492,23 @@ function getWasmBundleEntry(sha256) {
 }
 
 function putWasmBundle(sha256, entry) {
-  if (wasmBundles.has(sha256)) {
+  const prev = wasmBundles.get(sha256);
+  if (prev) {
+    wasmBundleTotalBytes -= prev.bytes.byteLength;
     wasmBundles.delete(sha256);
   }
   wasmBundles.set(sha256, entry);
-  while (wasmBundles.size > MAX_WASM_BUNDLE_ENTRIES) {
-    const oldest = wasmBundles.keys().next().value;
-    wasmBundles.delete(oldest);
+  wasmBundleTotalBytes += entry.bytes.byteLength;
+  while (
+    wasmBundles.size > 1 &&
+    (wasmBundles.size > MAX_WASM_BUNDLE_ENTRIES || wasmBundleTotalBytes > MAX_WASM_BUNDLE_TOTAL_BYTES)
+  ) {
+    const oldestKey = wasmBundles.keys().next().value;
+    const oldestVal = wasmBundles.get(oldestKey);
+    wasmBundles.delete(oldestKey);
+    if (oldestVal) {
+      wasmBundleTotalBytes -= oldestVal.bytes.byteLength;
+    }
   }
 }
 
@@ -353,7 +551,7 @@ async function handleBundleUpload(request) {
     offset += c.byteLength;
   }
 
-  // Defense-in-depth: validate \0asm header, sections, and Memory limits before hashing/caching.
+  // Defense-in-depth: validate \0asm header, sections, table/memory limits, and no Start section.
   const check = validateWasmBinaryBytes(rawBytes);
   if (!check.ok) {
     return Response.json({ error: check.error }, { status: 400 });
@@ -368,6 +566,8 @@ async function handleBundleUpload(request) {
     bytes: rawBytes,
     initialPages: check.initialPages,
     maxPages: check.maxPages,
+    memSection: check.memSection,
+    pureImportsValid: check.pureImportsValid,
   });
   return Response.json({ ok: true, wasm_sha256: actualSha, bytes: rawBytes.byteLength });
 }
@@ -573,17 +773,22 @@ export class EgressProxy extends WorkerEntrypoint {
 /**
  * Capability-scoped telemetry binding (`env.TELEMETRY`) so network-blind interceptors
  * can still emit structured logs and bounded custom OTel attributes/metrics.
+ * Enforces per-invocation budgets across log, metric, and setAttr so timed-out zombie
+ * tasks or tight hostcall loops cannot flood dispatcher memory/stdout.
  */
 export class TelemetryBinding extends WorkerEntrypoint {
   async log(level, message, fields = {}) {
-    const { interceptorId, version, policy } = this.ctx.props;
+    const { interceptorId, version, policy, invocationId } = this.ctx.props;
     if (policy && policy.logs === false) return;
+    if (!consumeLogBudget(invocationId)) return;
+    const rawMsg = String(message ?? "");
+    const clippedMsg = rawMsg.length > MAX_REDACT_STRING_CHARS ? `${rawMsg.slice(0, MAX_REDACT_STRING_CHARS)}...[TRUNCATED]` : rawMsg;
     console.log(JSON.stringify({
       event: "weir.interceptor.log",
-      level: String(level || "info"),
+      level: String(level || "info").slice(0, 16),
       interceptor: interceptorId,
       version,
-      message: redactString(message),
+      message: redactString(clippedMsg),
       fields: redactValue(fields),
     }));
   }
@@ -594,7 +799,7 @@ export class TelemetryBinding extends WorkerEntrypoint {
     if (!consumeMetricBudget(invocationId)) return;
     console.log(JSON.stringify({
       event: "weir.interceptor.custom_metric",
-      name: `weir.interceptor.custom.${String(name)}`,
+      name: `weir.interceptor.custom.${String(name).slice(0, 128)}`,
       value: Number(value),
       labels: redactValue(labels),
       interceptor: interceptorId,
@@ -603,9 +808,10 @@ export class TelemetryBinding extends WorkerEntrypoint {
   }
 
   async setAttr(key, value) {
-    const { interceptorId, version, policy } = this.ctx.props;
+    const { interceptorId, version, policy, invocationId } = this.ctx.props;
     if (!policy || !policy.otel) return;
-    const safeKey = String(key);
+    if (!consumeAttrBudget(invocationId)) return;
+    const safeKey = String(key).slice(0, 128);
     const lk = safeKey.toLowerCase();
     const safeVal = !SAFE_LOG_KEYS.has(lk) && SENSITIVE_KEY_RE.test(lk)
       ? "[REDACTED]"
@@ -620,24 +826,28 @@ export class TelemetryBinding extends WorkerEntrypoint {
   }
 }
 
+// Bounded CryptoKey cache keyed by `${keyRef}:${sha256(rawKey)}` so per-invocation CryptoBinding
+// RPC stubs pay zero importKey overhead and automatically invalidate on key rotation.
+const MAX_CRYPTO_KEY_CACHE_ENTRIES = 64;
+const MAX_CRYPTO_INPUT_BYTES = 64 * 1024;
+const cryptoKeyCache = new Map();
+
 /**
  * Host-managed keyed crypto binding (`env.CRYPTO`) so secret key material never enters
  * a Dynamic Worker isolate. Uses domain separation between `hmacSha256` and `tokenize`,
- * caches imported CryptoKey handles, enforces >= 32-byte key material, and provides
- * constant-time `verifyHmac`.
+ * caches imported CryptoKey handles, enforces >= 32-byte key material, enforces per-invocation
+ * call budgets + post-timeout zombie termination, and provides constant-time `verifyHmac`.
  */
 export class CryptoBinding extends WorkerEntrypoint {
-  #keyCache = new Map();
-
   async #getCryptoKey(keyRef) {
-    const { policy, hostKeys } = this.ctx.props;
+    const { policy, hostKeys, invocationId } = this.ctx.props;
+    if (!consumeCryptoBudget(invocationId)) {
+      throw new Error("crypto capability denied");
+    }
     const allowedKeys = policy?.keys || [];
     if (!allowedKeys.includes(keyRef)) {
       throw new Error("crypto capability denied");
     }
-    const cached = this.#keyCache.get(keyRef);
-    if (cached) return cached;
-
     const secretMaterial = hostKeys?.[keyRef];
     if (!secretMaterial) {
       throw new Error("crypto key is not provisioned on host");
@@ -646,6 +856,13 @@ export class CryptoBinding extends WorkerEntrypoint {
     if (rawKey.byteLength < 32) {
       throw new Error("crypto key does not meet minimum length");
     }
+    const cacheKey = `${keyRef}:${await sha256Hex(rawKey)}`;
+    const cached = cryptoKeyCache.get(cacheKey);
+    if (cached) {
+      cryptoKeyCache.delete(cacheKey);
+      cryptoKeyCache.set(cacheKey, cached);
+      return cached;
+    }
     const cryptoKey = await crypto.subtle.importKey(
       "raw",
       rawKey,
@@ -653,13 +870,20 @@ export class CryptoBinding extends WorkerEntrypoint {
       false,
       ["sign", "verify"],
     );
-    this.#keyCache.set(keyRef, cryptoKey);
+    cryptoKeyCache.set(cacheKey, cryptoKey);
+    while (cryptoKeyCache.size > MAX_CRYPTO_KEY_CACHE_ENTRIES) {
+      const oldest = cryptoKeyCache.keys().next().value;
+      cryptoKeyCache.delete(oldest);
+    }
     return cryptoKey;
   }
 
   async #signDomain(keyRef, domainPrefix, input) {
     const cryptoKey = await this.#getCryptoKey(keyRef);
     const payload = textEncoder.encode(`${domainPrefix}${String(input)}`);
+    if (payload.byteLength > MAX_CRYPTO_INPUT_BYTES) {
+      throw new Error("crypto input exceeds limit");
+    }
     const sig = await crypto.subtle.sign("HMAC", cryptoKey, payload);
     return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
   }
@@ -675,6 +899,9 @@ export class CryptoBinding extends WorkerEntrypoint {
       return false;
     }
     const payload = textEncoder.encode(`weir:hmac:v1:${String(input)}`);
+    if (payload.byteLength > MAX_CRYPTO_INPUT_BYTES) {
+      throw new Error("crypto input exceeds limit");
+    }
     return await crypto.subtle.verify("HMAC", cryptoKey, sigBytes, payload);
   }
 
@@ -760,30 +987,31 @@ function makeCtx(meta, env) {
 }
 
 export class WeirHookEntrypoint extends WorkerEntrypoint {
-  #callEnv(telemetryBinding) {
+  #callEnv(telemetryBinding, cryptoBinding) {
     const out = { TELEMETRY: telemetryBinding || this.env.TELEMETRY };
-    if (this.env.CRYPTO !== undefined) out.CRYPTO = this.env.CRYPTO;
+    const cr = cryptoBinding || this.env.CRYPTO;
+    if (cr !== undefined) out.CRYPTO = cr;
     return out;
   }
 
-  async runAuth(payload, telemetryBinding) {
+  async runAuth(payload, telemetryBinding, cryptoBinding, _timeoutMs) {
     const fn = typeof userMod?.onAuth === "function" ? userMod.onAuth : null;
     if (!fn) return { decision: "abstain" };
-    const callEnv = this.#callEnv(telemetryBinding);
+    const callEnv = this.#callEnv(telemetryBinding, cryptoBinding);
     return await fn(payload, makeCtx({ stage: "auth" }, callEnv), callEnv);
   }
 
-  async runPre(payload, telemetryBinding) {
+  async runPre(payload, telemetryBinding, cryptoBinding, _timeoutMs) {
     const fn = typeof userMod?.onPreInference === "function" ? userMod.onPreInference : null;
     if (!fn) return { action: "pass" };
-    const callEnv = this.#callEnv(telemetryBinding);
+    const callEnv = this.#callEnv(telemetryBinding, cryptoBinding);
     return await fn(payload.request, makeCtx({ stage: "pre", principal: payload.principal }, callEnv), callEnv);
   }
 
-  async runPost(payload, telemetryBinding) {
+  async runPost(payload, telemetryBinding, cryptoBinding, _timeoutMs) {
     const fn = typeof userMod?.onPostStream === "function" ? userMod.onPostStream : null;
     if (!fn) return { mutated: false, aborted: false, events: payload.events };
-    const callEnv = this.#callEnv(telemetryBinding);
+    const callEnv = this.#callEnv(telemetryBinding, cryptoBinding);
     const ctx = makeCtx({
       stage: "post",
       principal: payload.principal,
@@ -841,6 +1069,7 @@ const EPERM = -1;
 const EACCES = -13;
 const EINVAL = -22;
 const ENOBUFS = -105;
+const ECANCELED = -125;
 
 function isPlainObject(val) {
   return Boolean(val) && typeof val === "object" && !Array.isArray(val);
@@ -886,29 +1115,44 @@ function parseJsonBytes(bytes) {
   }
 }
 
-async function runWasmStage(exportName, payloadObj, callEnv, defaultResult) {
+async function runWasmStage(exportName, payloadObj, callEnv, defaultResult, timeoutMs) {
   const inBytes = textEncoder.encode(JSON.stringify(payloadObj));
   if (inBytes.byteLength > MAX_INPUT_BYTES) {
     throw new Error("wasm input exceeds limit");
   }
+  const budgetMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Number(timeoutMs) : 1500;
+  const deadline = performance.now() + budgetMs;
+  const remainingMs = () => deadline - performance.now();
+
   let memory = null;
   let resultBytes = null;
   let bridgeViolation = false;
   let inst = null;
 
+  const checkDeadline = () => {
+    if (remainingMs() <= 0) {
+      bridgeViolation = true;
+      return false;
+    }
+    return true;
+  };
+
   const imports = {
     env: {
       weir_input_len() {
+        if (!checkDeadline()) return ECANCELED;
         return inBytes.byteLength;
       },
 
       weir_get_input(outPtr, outCap) {
+        if (!checkDeadline()) return ECANCELED;
         const wr = writeWasmBytes(memory, outPtr, outCap, inBytes);
         if (wr.fatal) bridgeViolation = true;
         return wr.code;
       },
 
       weir_set_result(inPtr, inLen) {
+        if (!checkDeadline()) return ECANCELED;
         const rd = readWasmBytes(memory, inPtr, inLen, MAX_DECISION_BYTES);
         if (!rd.ok) {
           if (rd.fatal) bridgeViolation = true;
@@ -920,6 +1164,7 @@ async function runWasmStage(exportName, payloadObj, callEnv, defaultResult) {
 
       weir_telemetry_log: new WebAssembly.Suspending(async (inPtr, inLen) => {
         try {
+          if (!checkDeadline()) return ECANCELED;
           const rd = readWasmBytes(memory, inPtr, inLen, MAX_HOST_INPUT_BYTES);
           if (!rd.ok) {
             if (rd.fatal) bridgeViolation = true;
@@ -930,7 +1175,7 @@ async function runWasmStage(exportName, payloadObj, callEnv, defaultResult) {
           if (!callEnv.TELEMETRY) return EACCES;
           const fields = isPlainObject(req.fields) ? req.fields : {};
           await callEnv.TELEMETRY.log(String(req.level || "info"), String(req.message || ""), fields);
-          return 0;
+          return checkDeadline() ? 0 : ECANCELED;
         } catch {
           return EPERM;
         }
@@ -938,6 +1183,7 @@ async function runWasmStage(exportName, payloadObj, callEnv, defaultResult) {
 
       weir_telemetry_metric: new WebAssembly.Suspending(async (inPtr, inLen) => {
         try {
+          if (!checkDeadline()) return ECANCELED;
           const rd = readWasmBytes(memory, inPtr, inLen, MAX_HOST_INPUT_BYTES);
           if (!rd.ok) {
             if (rd.fatal) bridgeViolation = true;
@@ -948,7 +1194,7 @@ async function runWasmStage(exportName, payloadObj, callEnv, defaultResult) {
           if (!callEnv.TELEMETRY) return EACCES;
           const labels = isPlainObject(req.labels) ? req.labels : {};
           await callEnv.TELEMETRY.metric(String(req.name || ""), Number(req.value || 0), labels);
-          return 0;
+          return checkDeadline() ? 0 : ECANCELED;
         } catch {
           return EPERM;
         }
@@ -956,6 +1202,7 @@ async function runWasmStage(exportName, payloadObj, callEnv, defaultResult) {
 
       weir_telemetry_set_attr: new WebAssembly.Suspending(async (inPtr, inLen) => {
         try {
+          if (!checkDeadline()) return ECANCELED;
           const rd = readWasmBytes(memory, inPtr, inLen, MAX_HOST_INPUT_BYTES);
           if (!rd.ok) {
             if (rd.fatal) bridgeViolation = true;
@@ -965,7 +1212,7 @@ async function runWasmStage(exportName, payloadObj, callEnv, defaultResult) {
           if (!isPlainObject(req)) return EINVAL;
           if (!callEnv.TELEMETRY) return EACCES;
           await callEnv.TELEMETRY.setAttr(String(req.key || ""), req.value ?? "");
-          return 0;
+          return checkDeadline() ? 0 : ECANCELED;
         } catch {
           return EPERM;
         }
@@ -973,6 +1220,7 @@ async function runWasmStage(exportName, payloadObj, callEnv, defaultResult) {
 
       weir_crypto_hmac: new WebAssembly.Suspending(async (inPtr, inLen, outPtr, outCap) => {
         try {
+          if (!checkDeadline()) return ECANCELED;
           if (!CRYPTO_ENABLED || !callEnv.CRYPTO) return EACCES;
           const rd = readWasmBytes(memory, inPtr, inLen, MAX_HOST_INPUT_BYTES);
           if (!rd.ok) {
@@ -987,6 +1235,7 @@ async function runWasmStage(exportName, payloadObj, callEnv, defaultResult) {
           const req = parseJsonBytes(rd.bytes);
           if (!isPlainObject(req) || typeof req.key_ref !== "string") return EINVAL;
           const hex = await callEnv.CRYPTO.hmacSha256(req.key_ref, String(req.input ?? ""));
+          if (!checkDeadline()) return ECANCELED;
           const outBytes = textEncoder.encode(String(hex));
           const wr = writeWasmBytes(memory, outPtr, outCap, outBytes);
           if (wr.fatal) bridgeViolation = true;
@@ -998,6 +1247,7 @@ async function runWasmStage(exportName, payloadObj, callEnv, defaultResult) {
 
       weir_crypto_verify: new WebAssembly.Suspending(async (inPtr, inLen) => {
         try {
+          if (!checkDeadline()) return ECANCELED;
           if (!CRYPTO_ENABLED || !callEnv.CRYPTO) return EACCES;
           const rd = readWasmBytes(memory, inPtr, inLen, MAX_HOST_INPUT_BYTES);
           if (!rd.ok) {
@@ -1011,6 +1261,7 @@ async function runWasmStage(exportName, payloadObj, callEnv, defaultResult) {
             String(req.input ?? ""),
             String(req.expected_hex ?? ""),
           );
+          if (!checkDeadline()) return ECANCELED;
           return valid ? 1 : 0;
         } catch (err) {
           return String(err).toLowerCase().includes("denied") ? EACCES : EPERM;
@@ -1019,6 +1270,7 @@ async function runWasmStage(exportName, payloadObj, callEnv, defaultResult) {
 
       weir_crypto_tokenize: new WebAssembly.Suspending(async (inPtr, inLen, outPtr, outCap) => {
         try {
+          if (!checkDeadline()) return ECANCELED;
           if (!CRYPTO_ENABLED || !callEnv.CRYPTO) return EACCES;
           const rd = readWasmBytes(memory, inPtr, inLen, MAX_HOST_INPUT_BYTES);
           if (!rd.ok) {
@@ -1033,6 +1285,7 @@ async function runWasmStage(exportName, payloadObj, callEnv, defaultResult) {
           const req = parseJsonBytes(rd.bytes);
           if (!isPlainObject(req) || typeof req.key_ref !== "string") return EINVAL;
           const tok = await callEnv.CRYPTO.tokenize(req.key_ref, String(req.value ?? ""));
+          if (!checkDeadline()) return ECANCELED;
           const outBytes = textEncoder.encode(String(tok));
           const wr = writeWasmBytes(memory, outPtr, outCap, outBytes);
           if (wr.fatal) bridgeViolation = true;
@@ -1044,6 +1297,7 @@ async function runWasmStage(exportName, payloadObj, callEnv, defaultResult) {
 
       weir_http_fetch: new WebAssembly.Suspending(async (inPtr, inLen, outPtr, outCap) => {
         try {
+          if (!checkDeadline()) return ECANCELED;
           if (!HTTP_ENABLED) return EACCES;
           // Snapshot input bytes BEFORE any await (eliminates JSPI buffer TOCTOU).
           const rd = readWasmBytes(memory, inPtr, inLen, MAX_HOST_INPUT_BYTES);
@@ -1074,17 +1328,30 @@ async function runWasmStage(exportName, payloadObj, callEnv, defaultResult) {
           const headers = new Headers();
           if (req.headers !== undefined) {
             if (!isPlainObject(req.headers)) return EINVAL;
-            for (const [k, v] of Object.entries(req.headers)) {
+            const entries = Object.entries(req.headers);
+            if (entries.length > 64) return EINVAL;
+            for (const [k, v] of entries) {
               headers.set(String(k), String(v));
             }
           }
-          const init = { method, headers };
+          const rem = remainingMs();
+          if (rem <= 0) {
+            bridgeViolation = true;
+            return ECANCELED;
+          }
+          const init = { method, headers, signal: AbortSignal.timeout(Math.max(1, Math.ceil(rem))) };
           if (method !== "GET" && method !== "HEAD" && typeof req.body === "string" && req.body.length > 0) {
             init.body = req.body;
           }
 
           // Calls isolate globalThis.fetch so EgressProxy enforces all outbound rules.
           const resp = await globalThis.fetch(parsedUrl.toString(), init);
+          if (!checkDeadline()) {
+            if (resp.body) {
+              try { await resp.body.cancel(); } catch (_) {}
+            }
+            return ECANCELED;
+          }
           const maxBodyBytes = Math.min(cap, MAX_HTTP_RESP_BYTES);
           const declaredLen = Number(resp.headers.get("content-length"));
           if (Number.isFinite(declaredLen) && declaredLen > maxBodyBytes) {
@@ -1101,6 +1368,10 @@ async function runWasmStage(exportName, payloadObj, callEnv, defaultResult) {
             const reader = resp.body.getReader();
             try {
               while (true) {
+                if (!checkDeadline()) {
+                  await reader.cancel();
+                  return ECANCELED;
+                }
                 const { done, value } = await reader.read();
                 if (done) break;
                 if (value && value.byteLength > 0) {
@@ -1133,10 +1404,15 @@ async function runWasmStage(exportName, payloadObj, callEnv, defaultResult) {
           }
 
           // Re-acquire memory.buffer and re-validate outPtr/outCap AFTER await.
+          if (!checkDeadline()) return ECANCELED;
           const wr = writeWasmBytes(memory, outPtr, cap, envelopeBytes);
           if (wr.fatal) bridgeViolation = true;
           return wr.code;
-        } catch {
+        } catch (err) {
+          if (!checkDeadline() || err?.name === "TimeoutError" || err?.name === "AbortError") {
+            bridgeViolation = true;
+            return ECANCELED;
+          }
           return EPERM;
         }
       }),
@@ -1183,26 +1459,29 @@ async function runWasmStage(exportName, payloadObj, callEnv, defaultResult) {
 }
 
 export class WeirHookEntrypoint extends WorkerEntrypoint {
-  #callEnv(telemetryBinding) {
+  #callEnv(telemetryBinding, cryptoBinding) {
     const out = { TELEMETRY: telemetryBinding || this.env.TELEMETRY };
-    if (this.env.CRYPTO !== undefined) out.CRYPTO = this.env.CRYPTO;
+    const cr = cryptoBinding || this.env.CRYPTO;
+    if (cr !== undefined) out.CRYPTO = cr;
     return out;
   }
 
-  async runAuth(payload, telemetryBinding) {
-    return await runWasmStage("weir_auth", payload, this.#callEnv(telemetryBinding), { decision: "abstain" });
+  async runAuth(payload, telemetryBinding, cryptoBinding, timeoutMs) {
+    return await runWasmStage("weir_auth", payload, this.#callEnv(telemetryBinding, cryptoBinding), { decision: "abstain" }, timeoutMs);
   }
 
-  async runPre(payload, telemetryBinding) {
-    return await runWasmStage("weir_pre", payload, this.#callEnv(telemetryBinding), { action: "pass" });
+  async runPre(payload, telemetryBinding, cryptoBinding, timeoutMs) {
+    return await runWasmStage("weir_pre", payload, this.#callEnv(telemetryBinding, cryptoBinding), { action: "pass" }, timeoutMs);
   }
 
-  async runPost(payload, telemetryBinding) {
-    return await runWasmStage("weir_post", payload, this.#callEnv(telemetryBinding), {
-      mutated: false,
-      aborted: false,
-      events: payload.events,
-    });
+  async runPost(payload, telemetryBinding, cryptoBinding, timeoutMs) {
+    return await runWasmStage(
+      "weir_post",
+      payload,
+      this.#callEnv(telemetryBinding, cryptoBinding),
+      { mutated: false, aborted: false, events: payload.events },
+      timeoutMs,
+    );
   }
 }
 
@@ -1215,7 +1494,8 @@ export default {
 }
 
 function stepCacheKey(step) {
-  return `${step.name}:${step.code_sha256 || ""}:${step.wasm_sha256 || ""}:${step.manifest_sha256}:${step.mode}:${step.secrets_sha256 || ""}`;
+  const maxPages = step.wasm_sha256 ? resolveStepWasmMaxPages(step) : 0;
+  return `${step.name}:${step.code_sha256 || ""}:${step.wasm_sha256 || ""}:${maxPages}:${step.manifest_sha256}:${step.mode}:${step.secrets_sha256 || ""}`;
 }
 
 function makeTelemetryBinding(ctx, step, invocationId) {
@@ -1230,22 +1510,39 @@ function makeTelemetryBinding(ctx, step, invocationId) {
   });
 }
 
+function makeCryptoBinding(ctx, step, invocationId) {
+  const caps = step.manifest?.capabilities || {};
+  if (!caps.crypto?.enabled) return undefined;
+  return ctx.exports.CryptoBinding({
+    props: {
+      interceptorId: step.name,
+      policy: caps.crypto,
+      hostKeys: step.host_keys || {},
+      invocationId,
+    },
+  });
+}
+
 function resolveStepWasmMaxPages(step) {
   const raw = Number(step?.manifest?.limits?.max_wasm_memory_pages ?? 256);
   if (!Number.isFinite(raw) || raw < 1) return 256;
   return Math.min(HARD_MAX_WASM_PAGES, Math.floor(raw));
 }
 
-function getValidatedWasmCopy(wasmSha, step, bundleMap) {
+function getValidatedWasmCopy(wasmSha, step, bundleMap, isPureWasm) {
   const entry = bundleMap?.get(wasmSha) || getWasmBundleEntry(wasmSha);
   if (!entry) {
     throw new Error("wasm bundle missing from cache");
+  }
+  if (isPureWasm && !entry.pureImportsValid) {
+    throw new Error("pure wasm module declares forbidden imports");
   }
   const limitPages = resolveStepWasmMaxPages(step);
   if (entry.initialPages > limitPages || (entry.maxPages !== null && entry.maxPages > limitPages)) {
     throw new Error("wasm bundle memory exceeds step max_wasm_memory_pages");
   }
-  return entry.bytes.slice();
+  // Clamp unbounded Section 5 memories (`flags = 0x00`) to `limitPages` so V8 enforces the cap natively.
+  return clampWasmMemoryMax(entry, limitPages);
 }
 
 function buildWorkerSpec(ctx, step, invocationId, bundleMap) {
@@ -1266,15 +1563,8 @@ function buildWorkerSpec(ctx, step, invocationId, bundleMap) {
   const envBindings = {};
   if (httpCap.enabled) {
     envBindings.TELEMETRY = makeTelemetryBinding(ctx, step, invocationId);
-  }
-  if (caps.crypto?.enabled) {
-    envBindings.CRYPTO = ctx.exports.CryptoBinding({
-      props: {
-        interceptorId: step.name,
-        policy: caps.crypto,
-        hostKeys: step.host_keys || {},
-      },
-    });
+    const cr = makeCryptoBinding(ctx, step, invocationId);
+    if (cr !== undefined) envBindings.CRYPTO = cr;
   }
 
   const wasmSha = typeof step.wasm_sha256 === "string" ? step.wasm_sha256.trim().toLowerCase() : "";
@@ -1284,7 +1574,7 @@ function buildWorkerSpec(ctx, step, invocationId, bundleMap) {
   };
 
   if (isPureWasm) {
-    const wasmCopy = getValidatedWasmCopy(wasmSha, step, bundleMap);
+    const wasmCopy = getValidatedWasmCopy(wasmSha, step, bundleMap, true);
     modules["__bootstrap.js"] = buildWasmBootstrapShim(step.manifest);
     modules["hook.wasm"] = { wasm: wasmCopy };
   } else {
@@ -1294,6 +1584,7 @@ function buildWorkerSpec(ctx, step, invocationId, bundleMap) {
       const modName = String(step.wasm_module_name || step.manifest?.wasm || "hook.wasm");
       if (
         !modName ||
+        !SAFE_HYBRID_WASM_RE.test(modName) ||
         modName.startsWith("/") ||
         modName.includes("..") ||
         modName.includes("\\") ||
@@ -1301,7 +1592,7 @@ function buildWorkerSpec(ctx, step, invocationId, bundleMap) {
       ) {
         throw new Error("invalid hybrid wasm module name");
       }
-      const wasmCopy = getValidatedWasmCopy(wasmSha, step, bundleMap);
+      const wasmCopy = getValidatedWasmCopy(wasmSha, step, bundleMap, false);
       modules[modName] = { wasm: wasmCopy };
     }
   }
@@ -1325,18 +1616,20 @@ function buildWorkerSpec(ctx, step, invocationId, bundleMap) {
 
 function loadDynamicWorker(env, ctx, step, invocationId, bundleMap) {
   if (step.manifest?.capabilities?.http?.enabled) {
-    // Load an isolated per-invocation worker so EgressProxy binds exclusively to this invocationId.
+    // Load an isolated per-invocation worker so EgressProxy, Telemetry, and Crypto bind exclusively to invocationId.
     return {
       stub: env.LOADER.load(buildWorkerSpec(ctx, step, invocationId, bundleMap)),
       telemetryBinding: undefined,
+      cryptoBinding: undefined,
     };
   }
-  // Keep network-blind isolates warm via LOADER.get and pass a per-invocation TelemetryBinding RPC stub.
+  // Keep network-blind isolates warm via LOADER.get and pass per-invocation Telemetry + Crypto RPC stubs.
   const cacheKey = stepCacheKey(step);
   const stub = env.LOADER.get(cacheKey, async () => buildWorkerSpec(ctx, step, null, bundleMap));
   return {
     stub,
     telemetryBinding: makeTelemetryBinding(ctx, step, invocationId),
+    cryptoBinding: makeCryptoBinding(ctx, step, invocationId),
   };
 }
 
@@ -1346,9 +1639,9 @@ async function runWithStepBudget(env, ctx, step, bundleMap, fn) {
   const maxMetrics = normalizeBudgetLimit(step.manifest?.capabilities?.telemetry?.max_custom_metrics, 4);
   beginInvocationBudget(invocationId, maxEgress, maxMetrics);
   try {
-    const { stub, telemetryBinding } = loadDynamicWorker(env, ctx, step, invocationId, bundleMap);
+    const { stub, telemetryBinding, cryptoBinding } = loadDynamicWorker(env, ctx, step, invocationId, bundleMap);
     const ep = stub.getEntrypoint("WeirHookEntrypoint");
-    return await fn(ep, telemetryBinding);
+    return await fn(ep, telemetryBinding, cryptoBinding);
   } finally {
     endInvocationBudget(invocationId);
   }
@@ -1368,6 +1661,11 @@ async function withTimeout(promise, timeoutMs) {
   }
 }
 
+const MAX_DECISION_TEXT_CHARS = 1024;
+const MAX_DECISION_GROUPS = 64;
+const MAX_DECISION_EVENTS = 4096;
+const MAX_MUTATED_BODY_BYTES = 12 * 1024 * 1024;
+
 function sanitizeHttpStatus(raw, fallback) {
   const n = Math.floor(Number(raw));
   return Number.isFinite(n) && n >= 100 && n <= 599 ? n : fallback;
@@ -1378,20 +1676,33 @@ function sanitizeNonNegInt(raw) {
   return Number.isFinite(n) && n >= 0 ? n : 0;
 }
 
+function sanitizeDecisionText(raw, fallback) {
+  if (typeof raw !== "string" || !raw) return fallback;
+  return raw.length > MAX_DECISION_TEXT_CHARS ? raw.slice(0, MAX_DECISION_TEXT_CHARS) : raw;
+}
+
 function sanitizeStringArray(raw, fallback) {
   if (!Array.isArray(raw)) return fallback;
-  return raw.filter((item) => typeof item === "string");
+  return raw
+    .filter((item) => typeof item === "string")
+    .slice(0, MAX_DECISION_GROUPS)
+    .map((s) => (s.length > 256 ? s.slice(0, 256) : s));
 }
 
 function sanitizeCanonicalEvents(raw) {
-  if (!Array.isArray(raw)) return null;
+  if (!Array.isArray(raw) || raw.length > MAX_DECISION_EVENTS) return null;
   const out = [];
+  let totalChars = 0;
   for (const item of raw) {
     if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+    const delta = typeof item.delta === "string" ? item.delta : "";
+    const rawSse = typeof item.raw_sse === "string" ? item.raw_sse : "";
+    totalChars += delta.length + rawSse.length;
+    if (totalChars > MAX_MUTATED_BODY_BYTES) return null;
     out.push({
-      event_type: typeof item.event_type === "string" ? item.event_type : "text_delta",
-      delta: typeof item.delta === "string" ? item.delta : "",
-      raw_sse: typeof item.raw_sse === "string" ? item.raw_sse : "",
+      event_type: typeof item.event_type === "string" ? item.event_type.slice(0, 64) : "text_delta",
+      delta,
+      raw_sse: rawSse,
       input_tokens: sanitizeNonNegInt(item.input_tokens),
       output_tokens: sanitizeNonNegInt(item.output_tokens),
     });
@@ -1479,10 +1790,11 @@ async function handleAuth(body, env, ctx) {
   // Fire tap auth hooks asynchronously via ctx.waitUntil(); they can never reject or mutate principal.
   for (const tapStep of tapSteps) {
     const tapPayload = structuredClone(buildAuthPayloadForStep(body, tapStep));
+    const tapTimeout = tapStep.timeout_ms || 1500;
     ctx.waitUntil((async () => {
       try {
-        await runWithStepBudget(env, ctx, tapStep, bundleMap, async (ep, telemetryBinding) => {
-          await withTimeout(ep.runAuth(tapPayload, telemetryBinding), tapStep.timeout_ms || 1500);
+        await runWithStepBudget(env, ctx, tapStep, bundleMap, async (ep, telemetryBinding, cryptoBinding) => {
+          await withTimeout(ep.runAuth(tapPayload, telemetryBinding, cryptoBinding, tapTimeout), tapTimeout);
         });
       } catch (err) {
         console.warn(JSON.stringify({
@@ -1497,10 +1809,11 @@ async function handleAuth(body, env, ctx) {
 
   for (const step of inlineSteps) {
     const t0 = performance.now();
+    const stepTimeout = step.timeout_ms || 40;
     try {
       const payloadForStep = buildAuthPayloadForStep(body, step);
-      const res = await runWithStepBudget(env, ctx, step, bundleMap, async (ep, telemetryBinding) => {
-        return await withTimeout(ep.runAuth(payloadForStep, telemetryBinding), step.timeout_ms || 40);
+      const res = await runWithStepBudget(env, ctx, step, bundleMap, async (ep, telemetryBinding, cryptoBinding) => {
+        return await withTimeout(ep.runAuth(payloadForStep, telemetryBinding, cryptoBinding, stepTimeout), stepTimeout);
       });
       const elapsed = Number((performance.now() - t0).toFixed(3));
       const canMutate = Boolean(step.manifest?.capabilities?.mutate);
@@ -1525,7 +1838,7 @@ async function handleAuth(body, env, ctx) {
           ...finalDecision,
           decision: "reject",
           status: sanitizeHttpStatus(res.status, 403),
-          reason: redactString(typeof res.reason === "string" && res.reason ? res.reason : "Rejected by auth interceptor"),
+          reason: redactString(sanitizeDecisionText(res.reason, "Rejected by auth interceptor")),
         };
         break;
       }
@@ -1534,13 +1847,11 @@ async function handleAuth(body, env, ctx) {
           decision: "allow",
           status: 200,
           reason: "",
-          user: typeof res.user === "string" && res.user ? res.user : finalDecision.user,
+          user: sanitizeDecisionText(res.user, finalDecision.user),
           groups: sanitizeStringArray(res.groups, finalDecision.groups),
-          upstream_auth_header: typeof res.upstream_auth_header === "string" && res.upstream_auth_header
-            ? res.upstream_auth_header
-            : finalDecision.upstream_auth_header,
+          upstream_auth_header: sanitizeDecisionText(res.upstream_auth_header, finalDecision.upstream_auth_header),
           upstream_auth_value: typeof res.upstream_auth_value === "string" && res.upstream_auth_value
-            ? res.upstream_auth_value
+            ? res.upstream_auth_value.slice(0, 8192)
             : finalDecision.upstream_auth_value,
         };
       }
@@ -1588,12 +1899,13 @@ async function handlePre(body, env, ctx) {
   if (tapSteps.length > 0) {
     const preTapSnapshot = structuredClone(currentReq);
     for (const tapStep of tapSteps) {
+      const tapTimeout = tapStep.timeout_ms || 1500;
       ctx.waitUntil((async () => {
         try {
-          await runWithStepBudget(env, ctx, tapStep, bundleMap, async (ep, telemetryBinding) => {
+          await runWithStepBudget(env, ctx, tapStep, bundleMap, async (ep, telemetryBinding, cryptoBinding) => {
             await withTimeout(
-              ep.runPre({ request: preTapSnapshot, principal: body.principal }, telemetryBinding),
-              tapStep.timeout_ms || 1500,
+              ep.runPre({ request: preTapSnapshot, principal: body.principal }, telemetryBinding, cryptoBinding, tapTimeout),
+              tapTimeout,
             );
           });
         } catch (err) {
@@ -1627,11 +1939,12 @@ async function handlePre(body, env, ctx) {
     }
 
     const t0 = performance.now();
+    const stepTimeout = step.timeout_ms || 50;
     try {
-      const res = await runWithStepBudget(env, ctx, step, bundleMap, async (ep, telemetryBinding) => {
+      const res = await runWithStepBudget(env, ctx, step, bundleMap, async (ep, telemetryBinding, cryptoBinding) => {
         return await withTimeout(
-          ep.runPre({ request: currentReq, principal: body.principal }, telemetryBinding),
-          step.timeout_ms || 50,
+          ep.runPre({ request: currentReq, principal: body.principal }, telemetryBinding, cryptoBinding, stepTimeout),
+          stepTimeout,
         );
       });
       const elapsed = Number((performance.now() - t0).toFixed(3));
@@ -1651,14 +1964,20 @@ async function handlePre(body, env, ctx) {
         return Response.json({
           action: "reject",
           status: sanitizeHttpStatus(res.status, 403),
-          code: typeof res.code === "string" && res.code ? res.code : "policy_rejected",
-          message: redactString(typeof res.message === "string" && res.message ? res.message : "Rejected by pre-inference interceptor"),
+          code: sanitizeDecisionText(res.code, "policy_rejected"),
+          message: redactString(sanitizeDecisionText(res.message, "Rejected by pre-inference interceptor")),
           mutated_body: "",
           mutated_input_text: "",
           timings,
         });
       }
       if (action === "mutate") {
+        if (
+          (typeof res.raw_body === "string" && res.raw_body.length > MAX_MUTATED_BODY_BYTES) ||
+          (typeof res.input_text === "string" && res.input_text.length > MAX_MUTATED_BODY_BYTES)
+        ) {
+          throw new Error("pre interceptor mutated body exceeds size limit");
+        }
         mutated = true;
         if (typeof res.raw_body === "string" && res.raw_body.length > 0) {
           currentReq.raw_body = res.raw_body;
@@ -1720,10 +2039,11 @@ async function handlePostStream(body, env, ctx) {
   if (tapSteps.length > 0) {
     const tapSnapshot = structuredClone(currentEvents);
     for (const tapStep of tapSteps) {
+      const tapTimeout = tapStep.timeout_ms || 1500;
       ctx.waitUntil((async () => {
         const t0 = performance.now();
         try {
-          await runWithStepBudget(env, ctx, tapStep, bundleMap, async (ep, telemetryBinding) => {
+          await runWithStepBudget(env, ctx, tapStep, bundleMap, async (ep, telemetryBinding, cryptoBinding) => {
             await withTimeout(
               ep.runPost(
                 {
@@ -1734,8 +2054,10 @@ async function handlePostStream(body, env, ctx) {
                   holdback_bytes: 0,
                 },
                 telemetryBinding,
+                cryptoBinding,
+                tapTimeout,
               ),
-              tapStep.timeout_ms || 1500,
+              tapTimeout,
             );
           });
           console.log(JSON.stringify({
@@ -1779,8 +2101,9 @@ async function handlePostStream(body, env, ctx) {
     }
 
     const t0 = performance.now();
+    const stepTimeout = step.timeout_ms || 50;
     try {
-      const res = await runWithStepBudget(env, ctx, step, bundleMap, async (ep, telemetryBinding) => {
+      const res = await runWithStepBudget(env, ctx, step, bundleMap, async (ep, telemetryBinding, cryptoBinding) => {
         return await withTimeout(
           ep.runPost(
             {
@@ -1791,8 +2114,10 @@ async function handlePostStream(body, env, ctx) {
               holdback_bytes: step.holdback_bytes || 0,
             },
             telemetryBinding,
+            cryptoBinding,
+            stepTimeout,
           ),
-          step.timeout_ms || 50,
+          stepTimeout,
         );
       });
       const elapsed = Number((performance.now() - t0).toFixed(3));
@@ -1804,14 +2129,14 @@ async function handlePostStream(body, env, ctx) {
         return Response.json({
           aborted: true,
           abort_status: sanitizeHttpStatus(res.abort_status ?? res.status, 451),
-          abort_code: typeof res.abort_code === "string" && res.abort_code
-            ? res.abort_code
-            : (typeof res.code === "string" && res.code ? res.code : "policy_violation"),
-          abort_message: redactString(
-            typeof res.abort_message === "string" && res.abort_message
-              ? res.abort_message
-              : (typeof res.message === "string" && res.message ? res.message : "Aborted by post-inference interceptor"),
+          abort_code: sanitizeDecisionText(
+            typeof res.abort_code === "string" && res.abort_code ? res.abort_code : res.code,
+            "policy_violation",
           ),
+          abort_message: redactString(sanitizeDecisionText(
+            typeof res.abort_message === "string" && res.abort_message ? res.abort_message : res.message,
+            "Aborted by post-inference interceptor",
+          )),
           mutated: false,
           events: [],
           timings,

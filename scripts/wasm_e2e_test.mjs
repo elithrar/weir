@@ -204,24 +204,47 @@ function buildConcurrencyMemoryProbeWasm(fetchReqJson) {
 }
 
 /**
- * Adversarial Wasm D: grows linear memory past `limits.max_wasm_memory_pages` at runtime
- * to verify `__bootstrap.js` catches post-growth violations and fails closed 503.
+ * Adversarial Wasm D:
+ * 1. Attempts a 1 GiB single-shot `memory.grow(16384)` OOM bomb (module omits declared max, flags=0x00).
+ *    Because Weir's `clampWasmMemoryMax` stamps `max = max_wasm_memory_pages` into Section 5,
+ *    V8 must refuse the growth natively in C++ and return `-1` without allocating a single page!
+ * 2. Then grows within cap (`memory.grow(1)`, 1 -> 2 pages) and copies the OK JSON into the newly
+ *    allocated second page (offset 65536) before calling `weir_set_result(65536, len)` — proving
+ *    both engine-level clamping AND `memory.grow`-safe `memory.buffer` re-acquisition!
  */
-function buildRuntimeMemoryGrowWasm(deltaPages) {
-  const okDecision = Buffer.from('{"action":"pass"}', "utf8");
+function buildRuntimeMemoryGrowWasm(bombPages) {
+  const bypassDecision = Buffer.from('{"action":"mutate","input_text":"GROW_BOMB_BYPASSED"}', "utf8");
+  const okDecision = Buffer.from('{"action":"mutate","input_text":"GROW_CLAMPED_AND_PAGE2_OK"}', "utf8");
   const types = vec([funcType([I32, I32], [I32]), funcType([], [I32])]);
   const imports = vec([[...strBytes("env"), ...strBytes("weir_set_result"), 0x00, 0x00]]);
   const funcs = vec([[0x01]]);
-  const mems = vec([[0x00, ...uleb(1)]]);
+  const mems = vec([[0x00, ...uleb(1)]]); // Unbounded flags=0x00 -> clamped by dispatcher!
   const exports = vec([
     [...strBytes("memory"), 0x02, 0x00],
     [...strBytes("weir_pre"), 0x00, 0x01],
   ]);
-  const data = vec([[0x00, 0x41, ...sleb(1024), 0x0b, ...uleb(okDecision.length), ...okDecision]]);
+  const data = vec([
+    [0x00, 0x41, ...sleb(1024), 0x0b, ...uleb(bypassDecision.length), ...bypassDecision],
+    [0x00, 0x41, ...sleb(2048), 0x0b, ...uleb(okDecision.length), ...okDecision],
+  ]);
+  // Copy okDecision byte-by-byte from 2048 to 65536 (page 2) after valid memory.grow(1)
+  const copyInsns = [];
+  for (let i = 0; i < okDecision.length; i += 1) {
+    copyInsns.push(0x41, ...sleb(65536 + i), 0x41, ...sleb(2048 + i), 0x2d, 0x00, 0x00, 0x3a, 0x00, 0x00);
+  }
   const body = [
-    0x00,
-    0x41, ...sleb(deltaPages), 0x40, 0x00, 0x1a, // memory.grow(deltaPages), drop
-    0x41, ...sleb(1024), 0x41, ...sleb(okDecision.length), 0x10, 0x00,
+    0x00, // 0 locals
+    // Step 1: try bombPages grow; if result != -1, V8 clamp failed!
+    0x41, ...sleb(bombPages), 0x40, 0x00, // memory.grow(bombPages)
+    0x41, ...sleb(-1), 0x47, // i32.ne(-1)
+    0x04, 0x40, // if (grew != -1)
+      0x41, ...sleb(1024), 0x41, ...sleb(bypassDecision.length), 0x10, 0x00,
+      0x0f,
+    0x0b,
+    // Step 2: grow +1 page (1 -> 2, within cap=2), write decision into page 2 (offset 65536)
+    0x41, 0x01, 0x40, 0x00, 0x1a, // memory.grow(1), drop
+    ...copyInsns,
+    0x41, ...sleb(65536), 0x41, ...sleb(okDecision.length), 0x10, 0x00,
     0x0b,
   ];
   const code = vec([[...uleb(body.length), ...body]]);
@@ -234,6 +257,32 @@ function buildRuntimeMemoryGrowWasm(deltaPages) {
     ...section(7, exports),
     ...section(10, code),
     ...section(11, data),
+  ]);
+}
+
+/**
+ * Adversarial Wasm E: imports a forbidden function (`env.evil_fn`) to verify pure-Wasm
+ * import allowlist rejects it fail-closed inside `workerd/dispatcher.js`.
+ */
+function buildForbiddenImportWasm() {
+  const types = vec([funcType([], [I32])]);
+  const imports = vec([[...strBytes("env"), ...strBytes("evil_fn"), 0x00, 0x00]]);
+  const funcs = vec([[0x00]]);
+  const mems = vec([[0x00, ...uleb(1)]]);
+  const exports = vec([
+    [...strBytes("memory"), 0x02, 0x00],
+    [...strBytes("weir_pre"), 0x00, 0x01],
+  ]);
+  const body = [0x00, 0x10, 0x00, 0x0b];
+  const code = vec([[...uleb(body.length), ...body]]);
+  return Buffer.from([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...section(1, types),
+    ...section(2, imports),
+    ...section(3, funcs),
+    ...section(5, mems),
+    ...section(7, exports),
+    ...section(10, code),
   ]);
 }
 
@@ -409,6 +458,20 @@ pub fn on_pre() -> i32 needs { weir_sdk.WeirHost } {
                 .Ok(_) => ctx.reject(500, "cap_bypassed", "Expected BufferTooSmall")
                 .Err(_) => ctx.reject(500, "unexpected_err", "Expected BufferTooSmall")
             }
+        }
+        if req.input_text == "TEST_ZOMBIE_TIMEOUT" {
+            let _ = ctx.http.try_fetch(weir_sdk.HttpRequest { method: "GET", url: "${policySrv.url}/slow" })
+            ctx.telemetry.log("info", "ZOMBIE_LEAK_AFTER_TIMEOUT", [("stage", "post_timeout")])
+            let _ = ctx.http.try_fetch(weir_sdk.HttpRequest { method: "GET", url: "${policySrv.url}/forbidden" })
+            return ctx.pass()
+        }
+        if req.input_text == "TEST_PROTO_AND_LOG_FLOOD" {
+            let i: u64 = 0
+            while i < 45 {
+                ctx.telemetry.log("info", "LOG_FLOOD_PROBE", [("__proto__", "polluted"), ("ok", "1")])
+                i += 1
+            }
+            return ctx.pass()
         }
         if req.input_text == "TEST_HTTP_FORBIDDEN" {
             let res = ctx.http.try_fetch(weir_sdk.HttpRequest { method: "GET", url: "${policySrv.url}/forbidden" })
@@ -755,12 +818,13 @@ pub fn on_post() -> i32 needs { weir_sdk.WeirHost } {
       assert.equal(badRes.json.message, "Pre-inference interceptor failed");
     }
 
-    // (c) Runtime memory.grow past limits.max_wasm_memory_pages (cap=2, grow by +4 -> 5 pages) fails closed 503
-    const growWasm = buildRuntimeMemoryGrowWasm(4);
+    // (c) Engine-level V8 clamp: 1 GiB single-shot memory.grow(16384) refused natively (-1, 0 bytes allocated),
+    //     while in-cap memory.grow(1) + writing decision to page 2 (offset 65536) succeeds!
+    const growWasm = buildRuntimeMemoryGrowWasm(16384);
     const growUp = await uploadBundle(growWasm);
     assert.equal(growUp.status, 200);
     const growRes = await dispatchPre("hi", {
-      name: "wasm-grow-bomb",
+      name: "wasm-grow-clamp",
       mode: "inline",
       timeout_ms: 300,
       failure: "fail_closed",
@@ -771,7 +835,7 @@ pub fn on_post() -> i32 needs { weir_sdk.WeirHost } {
       secrets_sha256: "",
       code: "",
       manifest: {
-        name: "wasm-grow-bomb",
+        name: "wasm-grow-clamp",
         entry: "hook.wasm",
         stages: ["pre"],
         capabilities: { mutate: true, http: { enabled: false }, crypto: { enabled: false } },
@@ -780,8 +844,36 @@ pub fn on_post() -> i32 needs { weir_sdk.WeirHost } {
       host_secrets: {},
       host_keys: {},
     });
-    assert.equal(growRes.json.action, "reject");
-    assert.equal(growRes.json.status, 503);
+    assert.equal(growRes.json.action, "mutate", `Expected engine-level grow clamp result, got: ${JSON.stringify(growRes)}`);
+    assert.equal(growRes.json.mutated_input_text, "GROW_CLAMPED_AND_PAGE2_OK");
+
+    // (c2) Forbidden pure-Wasm import (`env.evil_fn`) fails closed 503 inside dispatcher.js
+    const evilImpWasm = buildForbiddenImportWasm();
+    const evilImpUp = await uploadBundle(evilImpWasm);
+    assert.equal(evilImpUp.status, 200);
+    const evilImpRes = await dispatchPre("hi", {
+      name: "wasm-evil-import",
+      mode: "inline",
+      timeout_ms: 300,
+      failure: "fail_closed",
+      code_sha256: "",
+      wasm_sha256: evilImpUp.sha,
+      wasm_module_name: "hook.wasm",
+      manifest_sha256: "evil-imp-m1",
+      secrets_sha256: "",
+      code: "",
+      manifest: {
+        name: "wasm-evil-import",
+        entry: "hook.wasm",
+        stages: ["pre"],
+        capabilities: { mutate: true, http: { enabled: false }, crypto: { enabled: false } },
+        limits: { max_memory_mb: 32, max_wasm_memory_pages: 2 },
+      },
+      host_secrets: {},
+      host_keys: {},
+    });
+    assert.equal(evilImpRes.json.action, "reject");
+    assert.equal(evilImpRes.json.status, 503);
 
     // (d) Wasm trap (`unreachable`) fails closed 503 and does NOT poison subsequent calls
     const trapWasm = buildTrapWasm();
@@ -811,7 +903,7 @@ pub fn on_post() -> i32 needs { weir_sdk.WeirHost } {
     assert.equal(trapRes.json.action, "reject");
     assert.equal(trapRes.json.status, 503);
 
-    // Dispatcher stays healthy after OOB + grow + trap
+    // Dispatcher stays healthy after OOB + grow + forbidden import + trap
     const healthyRes = await dispatchPre("🚀 still healthy", {
       name: "wasm-utf8",
       mode: "inline",
@@ -980,7 +1072,7 @@ pub fn on_post() -> i32 needs { weir_sdk.WeirHost } {
     assert.equal(capRes.json.code, "upstream_resp_too_large");
     assert.ok(bigStreamBytesSent < 512 * 1024, `reader.cancel() did not stop 2 MiB stream early (sent ${bigStreamBytesSent} bytes)`);
 
-    // POST /bundles SHA-256 mismatch -> 400; bad magic -> 400; memory bomb/shared/imported -> 400; unauth -> 401; missing -> 428
+    // POST /bundles SHA-256 mismatch -> 400; bad magic -> 400; memory/table/start/order/type bombs -> 400; unauth -> 401; missing -> 428
     const mismatchUp = await uploadBundle(fullHookWasm, "0".repeat(64));
     assert.equal(mismatchUp.status, 400);
     assert.equal(mismatchUp.json.error, "wasm_sha256_mismatch");
@@ -990,13 +1082,22 @@ pub fn on_post() -> i32 needs { weir_sdk.WeirHost } {
     assert.equal(badMagicUp.status, 400);
     assert.equal(badMagicUp.json.error, "invalid_wasm_magic");
 
-    // Defense-in-depth inside workerd POST /bundles: reject memory bomb, shared memory, imported memory directly
-    const bombBundle = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x05, 0x05, 0x01, 0x00, 0x80, 0x80, 0x01]);
-    assert.equal((await uploadBundle(bombBundle)).status, 400);
-    const sharedBundle = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x05, 0x04, 0x01, 0x03, 0x01, 0x02]);
-    assert.equal((await uploadBundle(sharedBundle)).status, 400);
-    const importMemBundle = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x02, 0x0b, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x03, 0x6d, 0x65, 0x6d, 0x02, 0x00, 0x01]);
-    assert.equal((await uploadBundle(importMemBundle)).status, 400);
+    // Defense-in-depth inside workerd POST /bundles: reject memory bomb, shared memory, imported memory,
+    // table bomb, table64, Start section, out-of-order sections, and type compilation bomb directly
+    const adversarialBundles = [
+      ["memory_bomb", [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x05, 0x05, 0x01, 0x00, 0x80, 0x80, 0x01]],
+      ["shared_mem", [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x05, 0x04, 0x01, 0x03, 0x01, 0x02]],
+      ["import_mem", [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x02, 0x0b, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x03, 0x6d, 0x65, 0x6d, 0x02, 0x00, 0x01]],
+      ["table_bomb", [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x04, 0x06, 0x01, 0x70, 0x00, 0xa0, 0x8d, 0x06]],
+      ["table64", [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x04, 0x04, 0x01, 0x70, 0x04, 0x01]],
+      ["start_sec", [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x08, 0x01, 0x00]],
+      ["out_of_order", [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x07, 0x01, 0x00, 0x05, 0x03, 0x01, 0x00, 0x01]],
+      ["type_bomb", [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x03, 0xd0, 0x86, 0x03]],
+    ];
+    for (const [label, raw] of adversarialBundles) {
+      const up = await uploadBundle(Buffer.from(raw));
+      assert.equal(up.status, 400, `POST /bundles should reject ${label}, got ${up.status}: ${JSON.stringify(up.json)}`);
+    }
 
     const unauthBundle = await fetch(`${workerdUrl}/bundles`, {
       method: "POST",
@@ -1069,17 +1170,85 @@ pub fn on_post() -> i32 needs { weir_sdk.WeirHost } {
     const sdkResult = await sdkMod.withWasmInstance(helperMod, {}, (inst) => inst.exports.add_one(99));
     assert.equal(sdkResult, 100);
 
-    // Verify TelemetryBinding scrubbed secret logged from inside Blood Wasm!
-    await new Promise((r) => setTimeout(r, 150));
+    // W7: Zombie cancellation on timeout (`GHSA-84xm-r438-86px` class) + log-flood cap (`CVE-2026-140420` class) + `__proto__` stripping
+    const zombieRes = await dispatchPre("TEST_ZOMBIE_TIMEOUT", {
+      name: "wasm-zombie-timeout",
+      mode: "inline",
+      timeout_ms: 25,
+      failure: "fail_closed",
+      code_sha256: "",
+      wasm_sha256: fullSha,
+      wasm_module_name: "hook.wasm",
+      manifest_sha256: "zom-m1",
+      secrets_sha256: "",
+      code: "",
+      manifest: {
+        name: "wasm-zombie-timeout",
+        entry: "hook.wasm",
+        stages: ["pre"],
+        capabilities: {
+          telemetry: { logs: true, otel: false },
+          mutate: true,
+          http: {
+            enabled: true,
+            allow_inline: true,
+            allow_http: true,
+            allowed_methods: ["GET"],
+            allowed_hosts: [`127.0.0.1:${policySrv.port}`],
+            max_requests: 2,
+            timeout_ms: 1000,
+          },
+          crypto: { enabled: false },
+        },
+        limits: { max_memory_mb: 32, max_wasm_memory_pages: 64 },
+      },
+      host_secrets: {},
+      host_keys: {},
+    });
+    assert.equal(zombieRes.json.action, "reject");
+    assert.equal(zombieRes.json.status, 503);
+
+    const floodRes = await dispatchPre("TEST_PROTO_AND_LOG_FLOOD", {
+      name: "wasm-log-flood",
+      mode: "inline",
+      timeout_ms: 500,
+      failure: "fail_closed",
+      code_sha256: "",
+      wasm_sha256: fullSha,
+      wasm_module_name: "hook.wasm",
+      manifest_sha256: "fld-m1",
+      secrets_sha256: "",
+      code: "",
+      manifest: {
+        name: "wasm-log-flood",
+        entry: "hook.wasm",
+        stages: ["pre"],
+        capabilities: { telemetry: { logs: true, otel: false }, mutate: false, http: { enabled: false }, crypto: { enabled: false } },
+        limits: { max_memory_mb: 32, max_wasm_memory_pages: 64 },
+      },
+      host_secrets: {},
+      host_keys: {},
+    });
+    assert.equal(floodRes.status, 200);
+    assert.equal(floodRes.json.action, "pass");
+
+    // Wait past /slow's 80ms delay so any unkilled zombie would have logged or hit /forbidden
+    await new Promise((r) => setTimeout(r, 180));
     assert.ok(!weirLogs.includes("sk-wasm-secret-log-12345678"), "Unredacted bearer token from Wasm telemetry leaked in logs!");
+    assert.ok(!weirLogs.includes("ZOMBIE_LEAK_AFTER_TIMEOUT"), "Timed-out Wasm zombie logged after invocation deadline!");
+    assert.equal(forbiddenSinkHits, 0, "Timed-out Wasm zombie made post-timeout outbound HTTP request!");
+    const floodMatches = weirLogs.match(/LOG_FLOOD_PROBE/g) || [];
+    assert.equal(floodMatches.length, 32, `Expected log budget cap of 32 per invocation, got ${floodMatches.length}`);
+    assert.ok(!weirLogs.includes('"__proto__"'), "Prototype pollution key '__proto__' survived TelemetryBinding redactValue!");
 
     console.log("PASS: All Weir Blood -> Wasm E2E & security parity tests passed!");
     console.log("  - W1: Real Blood -> Wasm full-stack (auth+pre+post+crypto+http+telemetry+428 auto-sync+mutate:false)");
     console.log("  - W2: Per-invocation WebAssembly.Instance isolation under concurrency & sequential reuse");
-    console.log("  - W3: Multibyte UTF-8, OOB/null/neg-len bridge violations (opaque 503), runtime memory.grow cap, trap recovery, & holdback=0");
+    console.log("  - W3: Multibyte UTF-8, OOB/null/neg-len bridge violations (opaque 503), V8 memory.grow clamp, forbidden import, trap recovery, & holdback=0");
     console.log("  - W4: Mandatory EgressProxy HTTPS-only & globalOutbound: null (-EACCES) enforcement");
-    console.log(`  - W5: Streaming weir_http_fetch byte cap (-ENOBUFS + early cancel at ${bigStreamBytesSent}B) & POST /bundles SHA-256 + memory validation`);
+    console.log(`  - W5: Streaming weir_http_fetch byte cap (-ENOBUFS + early cancel at ${bigStreamBytesSent}B) & POST /bundles adversarial binary validation`);
     console.log("  - W6: Hybrid JS + Wasm mode + @weir/sdk withWasmInstance + Wasm telemetry secret redaction");
+    console.log("  - W7: Post-timeout Wasm zombie cancellation + 32-log/invocation flood cap + __proto__ stripping");
   } finally {
     try { process.kill(-weirProc.pid, "SIGTERM"); } catch {}
     upstream.server.close();

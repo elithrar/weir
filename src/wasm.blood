@@ -9,12 +9,32 @@ pub const DEFAULT_MAX_WASM_PAGES: u64 = 256
 /// Hard upper bound for `limits.max_wasm_memory_pages` (512 pages = 32 MiB).
 pub const HARD_MAX_WASM_PAGES: u64 = 512
 
+/// Structural caps defending against table bombs and tiny compilation bombs.
+pub const MAX_WASM_TYPES: u64 = 10_000
+pub const MAX_WASM_IMPORTS: u64 = 256
+pub const MAX_WASM_FUNCTIONS: u64 = 20_000
+pub const MAX_WASM_TABLES: u64 = 8
+pub const MAX_WASM_TABLE_INIT_ELEMS: u64 = 16_384
+pub const MAX_WASM_TABLE_MAX_ELEMS: u64 = 65_536
+pub const MAX_WASM_GLOBALS: u64 = 4_096
+pub const MAX_WASM_EXPORTS: u64 = 4_096
+pub const MAX_WASM_SEGMENTS: u64 = 10_000
+
+/// Recorded import entry for pure-Wasm allowlist enforcement.
+@derive(Eq, Show)
+pub struct WasmImportEntry {
+    pub module_name: str = ""
+    pub field_name: str = ""
+    pub kind: u8 = 0u8
+}
+
 /// Validated metadata extracted from a WebAssembly binary during load-time inspection.
 pub struct WasmSummary {
     pub initial_pages: u64 = 0
     pub max_pages: Option<u64> = .None
     pub exports_memory: bool = false
     pub export_names: Vec<str> = []
+    pub imports: Vec<WasmImportEntry> = []
 }
 
 priv fn read_byte(bytes: [u8], mut pos: u64, ctx: str) -> u8 fails { weir.config.ConfigError } {
@@ -59,24 +79,72 @@ priv fn read_name(bytes: [u8], mut pos: u64, ctx: str) -> str fails { weir.confi
     }
 }
 
-priv fn skip_table_limits(bytes: [u8], mut pos: u64, ctx: str) fails { weir.config.ConfigError } {
+/// Validates a 32-bit WebAssembly table limits entry, rejecting `table64` (`flags & 0x04`)
+/// and table-allocation DoS bombs (`min > 16384` or `max > 65536`).
+priv fn validate_table_limits(bytes: [u8], mut pos: u64, ctx: str) fails { weir.config.ConfigError } {
     let flags = read_byte(bytes, mut pos, ctx)?
+    if (flags & 0x04u8) != 0u8 {
+        fail weir.config.ConfigError { message: "64-bit wasm table (table64) is not supported in ${ctx}" }
+    }
     if flags != 0x00u8 && flags != 0x01u8 {
         fail weir.config.ConfigError { message: "invalid wasm table limits flags ${flags} in ${ctx}" }
     }
-    let _min = read_leb_u32(bytes, mut pos, ctx)?
+    let initial = read_leb_u32(bytes, mut pos, ctx)?
+    if initial > MAX_WASM_TABLE_INIT_ELEMS {
+        fail weir.config.ConfigError { message: "wasm table initial size (${initial}) exceeds limit (${MAX_WASM_TABLE_INIT_ELEMS}) in ${ctx}" }
+    }
     if flags == 0x01u8 {
-        let _max = read_leb_u32(bytes, mut pos, ctx)?
+        let max_elems = read_leb_u32(bytes, mut pos, ctx)?
+        if max_elems < initial {
+            fail weir.config.ConfigError { message: "wasm table max (${max_elems}) < initial (${initial}) in ${ctx}" }
+        }
+        if max_elems > MAX_WASM_TABLE_MAX_ELEMS {
+            fail weir.config.ConfigError { message: "wasm table max size (${max_elems}) exceeds limit (${MAX_WASM_TABLE_MAX_ELEMS}) in ${ctx}" }
+        }
     }
 }
 
+/// Maps a non-custom Wasm section ID to its canonical order rank (note DataCount=12 precedes Code=10).
+priv fn section_order_rank(section_id: u8) -> u8 {
+    if section_id == 12u8 {
+        10u8
+    } else if section_id == 10u8 {
+        11u8
+    } else if section_id == 11u8 {
+        12u8
+    } else if section_id == 13u8 {
+        // Tag section (exception handling proposal) sits after Memory (5) / before Global (6)
+        6u8
+    } else if section_id >= 6u8 && section_id <= 9u8 {
+        section_id + 1u8
+    } else {
+        section_id
+    }
+}
+
+/// Returns true if `(module_name, field_name)` is one of Weir's 10 allowed pure-Wasm host imports.
+pub fn is_allowed_pure_wasm_import(module_name: str, field_name: str) -> bool {
+    if module_name != "env" {
+        return false
+    }
+    field_name == "weir_input_len"
+        || field_name == "weir_get_input"
+        || field_name == "weir_set_result"
+        || field_name == "weir_telemetry_log"
+        || field_name == "weir_telemetry_metric"
+        || field_name == "weir_telemetry_set_attr"
+        || field_name == "weir_crypto_hmac"
+        || field_name == "weir_crypto_verify"
+        || field_name == "weir_crypto_tokenize"
+        || field_name == "weir_http_fetch"
+}
+
 /// Validates a WebAssembly binary before it is ever sent to `workerd`:
-/// - Enforces size cap (8 MiB) and `\0asm` v1 header
-/// - Walks all sections with strict sub-slice bounds checks and rejects duplicate non-custom sections
-/// - Rejects imported memories (Import section desc kind `0x02`)
-/// - Rejects shared memories (`flags & 0x02`), memory64 (`flags & 0x04`), multi-memory (`count > 1`),
-///   and initial/declared-max memory pages exceeding `max_pages`
-/// - Extracts exported function names and whether `memory` is exported
+/// - Enforces size cap (8 MiB), `\0asm` v1 header, strict canonical section ordering, and no duplicates
+/// - Forbids Start sections (`id = 8`) so instantiation cannot run side effects before host binding
+/// - Caps structural counts (types, imports, functions, tables, globals, exports, element/data segments)
+/// - Rejects imported memories, shared memory, memory64, multi-memory, table64, and oversized tables/memories
+/// - Extracts exported function names, imports, and whether `memory` is exported
 pub fn validate_wasm_binary(
     bytes: [u8],
     max_pages: u64,
@@ -101,6 +169,8 @@ pub fn validate_wasm_binary(
 
     let summary = WasmSummary {}
     let seen_sections_mask: u32 = 0
+    let last_order_rank: u8 = 0u8
+    let declared_func_count: Option<u64> = .None
     let pos: u64 = 8
 
     while pos < bytes.len() {
@@ -114,6 +184,11 @@ pub fn validate_wasm_binary(
                 fail weir.config.ConfigError { message: "duplicate wasm section id ${section_id}" }
             }
             seen_sections_mask = seen_sections_mask | bit
+            let rank = section_order_rank(section_id)
+            if rank <= last_order_rank {
+                fail weir.config.ConfigError { message: "out-of-order wasm section id ${section_id}" }
+            }
+            last_order_rank = rank
         }
         let section_len = read_leb_u32(bytes, mut pos, "section length")?
         if section_len > bytes.len() - pos {
@@ -123,20 +198,29 @@ pub fn validate_wasm_binary(
         let sec = bytes[pos..section_end]
         pos = section_end
 
-        if section_id == 2u8 {
-            // Import section: forbid imported memories so modules cannot smuggle shared/oversized memory.
+        if section_id == 1u8 {
+            let sp: u64 = 0
+            let count = read_leb_u32(sec, mut sp, "type count")?
+            if count > MAX_WASM_TYPES {
+                fail weir.config.ConfigError { message: "wasm type count (${count}) exceeds limit (${MAX_WASM_TYPES})" }
+            }
+        } else if section_id == 2u8 {
+            // Import section: forbid imported memories and cap import count + table limits.
             let sp: u64 = 0
             let count = read_leb_u32(sec, mut sp, "import count")?
+            if count > MAX_WASM_IMPORTS {
+                fail weir.config.ConfigError { message: "wasm import count (${count}) exceeds limit (${MAX_WASM_IMPORTS})" }
+            }
             let i: u64 = 0
             while i < count {
-                let _mod_name = read_name(sec, mut sp, "import module")?
-                let _field_name = read_name(sec, mut sp, "import field")?
+                let mod_name = read_name(sec, mut sp, "import module")?
+                let field_name = read_name(sec, mut sp, "import field")?
                 let kind = read_byte(sec, mut sp, "import kind")?
                 if kind == 0x00u8 {
                     let _type_idx = read_leb_u32(sec, mut sp, "import func typeidx")?
                 } else if kind == 0x01u8 {
                     let _elem_type = read_byte(sec, mut sp, "import table elemtype")?
-                    skip_table_limits(sec, mut sp, "import table limits")?
+                    validate_table_limits(sec, mut sp, "import table limits")?
                 } else if kind == 0x02u8 {
                     fail weir.config.ConfigError { message: "wasm module imports memory; interceptors must define and export their own unshared memory" }
                 } else if kind == 0x03u8 {
@@ -148,10 +232,41 @@ pub fn validate_wasm_binary(
                 } else {
                     fail weir.config.ConfigError { message: "unknown wasm import descriptor kind ${kind}" }
                 }
+                summary.imports.push(WasmImportEntry {
+                    module_name: move mod_name,
+                    field_name: move field_name,
+                    kind,
+                })
                 i += 1
             }
             if sp != sec.len() {
                 fail weir.config.ConfigError { message: "trailing bytes in wasm import section" }
+            }
+        } else if section_id == 3u8 {
+            let sp: u64 = 0
+            let count = read_leb_u32(sec, mut sp, "function count")?
+            if count > MAX_WASM_FUNCTIONS {
+                fail weir.config.ConfigError { message: "wasm function count (${count}) exceeds limit (${MAX_WASM_FUNCTIONS})" }
+            }
+            declared_func_count = .Some(count)
+        } else if section_id == 4u8 {
+            // Table section: prevent huge-table OOM bombs and table64 host-stack bugs.
+            let sp: u64 = 0
+            let count = read_leb_u32(sec, mut sp, "table count")?
+            if count > MAX_WASM_TABLES {
+                fail weir.config.ConfigError { message: "wasm table count (${count}) exceeds limit (${MAX_WASM_TABLES})" }
+            }
+            let i: u64 = 0
+            while i < count {
+                let first = read_byte(sec, mut sp, "table reftype")?
+                if first == 0x40u8 {
+                    fail weir.config.ConfigError { message: "wasm extended table init expressions are not supported" }
+                }
+                validate_table_limits(sec, mut sp, "table section")?
+                i += 1
+            }
+            if sp != sec.len() {
+                fail weir.config.ConfigError { message: "trailing bytes in wasm table section" }
             }
         } else if section_id == 5u8 {
             // Memory section: enforce single, unshared, 32-bit memory within page bounds.
@@ -190,10 +305,19 @@ pub fn validate_wasm_binary(
             if sp != sec.len() {
                 fail weir.config.ConfigError { message: "trailing bytes in wasm memory section" }
             }
+        } else if section_id == 6u8 {
+            let sp: u64 = 0
+            let count = read_leb_u32(sec, mut sp, "global count")?
+            if count > MAX_WASM_GLOBALS {
+                fail weir.config.ConfigError { message: "wasm global count (${count}) exceeds limit (${MAX_WASM_GLOBALS})" }
+            }
         } else if section_id == 7u8 {
             // Export section: check for exported `memory` and stage entrypoints.
             let sp: u64 = 0
             let count = read_leb_u32(sec, mut sp, "export count")?
+            if count > MAX_WASM_EXPORTS {
+                fail weir.config.ConfigError { message: "wasm export count (${count}) exceeds limit (${MAX_WASM_EXPORTS})" }
+            }
             let i: u64 = 0
             while i < count {
                 let name = read_name(sec, mut sp, "export")?
@@ -208,6 +332,23 @@ pub fn validate_wasm_binary(
             }
             if sp != sec.len() {
                 fail weir.config.ConfigError { message: "trailing bytes in wasm export section" }
+            }
+        } else if section_id == 8u8 {
+            fail weir.config.ConfigError { message: "wasm start section (id=8) is forbidden; use exported __wasm_call_ctors instead" }
+        } else if section_id == 9u8 || section_id == 11u8 {
+            let sp: u64 = 0
+            let count = read_leb_u32(sec, mut sp, "segment count")?
+            if count > MAX_WASM_SEGMENTS {
+                fail weir.config.ConfigError { message: "wasm segment count (${count}) exceeds limit (${MAX_WASM_SEGMENTS})" }
+            }
+        } else if section_id == 10u8 {
+            let sp: u64 = 0
+            let count = read_leb_u32(sec, mut sp, "code body count")?
+            if count > MAX_WASM_FUNCTIONS {
+                fail weir.config.ConfigError { message: "wasm code body count (${count}) exceeds limit (${MAX_WASM_FUNCTIONS})" }
+            }
+            if declared_func_count is .Some(fc) && fc != count {
+                fail weir.config.ConfigError { message: "wasm code body count (${count}) does not match function section count (${fc})" }
             }
         }
     }
@@ -228,7 +369,8 @@ pub fn stage_export_symbol(stage: str) -> str {
     }
 }
 
-/// Validates that a pure-Wasm interceptor exports linear `memory` and every stage declared in its manifest.
+/// Validates that a pure-Wasm interceptor exports linear `memory` and every stage declared in its manifest,
+/// and imports ONLY functions from Weir's allowlisted `env.weir_*` ABI.
 pub fn validate_pure_wasm_exports(
     summary: WasmSummary,
     stages: Vec<str>,
@@ -237,6 +379,13 @@ pub fn validate_pure_wasm_exports(
     if !summary.exports_memory {
         fail weir.config.ConfigError {
             message: "interceptor '${interceptor_name}': pure wasm entry must export linear 'memory'",
+        }
+    }
+    for imp in summary.imports {
+        if imp.kind != 0x00u8 || !is_allowed_pure_wasm_import(imp.module_name, imp.field_name) {
+            fail weir.config.ConfigError {
+                message: "interceptor '${interceptor_name}': forbidden pure wasm import '${imp.module_name}.${imp.field_name}' (kind=${imp.kind})",
+            }
         }
     }
     for stage in stages {

@@ -6,11 +6,15 @@ pub const MAX_INPUT_BYTES: u64 = 12 * 1024 * 1024
 /// Default caller-allocated buffer size for `ctx.http.*` JSON response envelopes (64 KiB).
 pub const DEFAULT_HTTP_BUFFER_BYTES: u64 = 65536
 
+/// Maximum caller-allocated buffer size permitted by Weir's `weir_http_fetch` bridge (256 KiB).
+pub const MAX_HTTP_BUFFER_BYTES: u64 = 256 * 1024
+
 /// Negative POSIX-style error codes returned by Weir JSPI host imports.
 pub const ERR_PERM: i32 = -1
 pub const ERR_ACCES: i32 = -13
 pub const ERR_INVAL: i32 = -22
 pub const ERR_NOBUFS: i32 = -105
+pub const ERR_CANCELED: i32 = -125
 
 /// Structured error returned by `try_*` host capability calls.
 @derive(Copy, Eq, Show)
@@ -18,6 +22,7 @@ pub enum HostError {
     AccessDenied,
     InvalidInput,
     BufferTooSmall,
+    Canceled,
     HostFailure { code: i32 },
 }
 
@@ -28,6 +33,8 @@ priv fn host_error_from_code(code: i32) -> HostError {
         HostError.InvalidInput
     } else if code == ERR_NOBUFS {
         HostError.BufferTooSmall
+    } else if code == ERR_CANCELED {
+        HostError.Canceled
     } else {
         HostError.HostFailure { code }
     }
@@ -341,7 +348,7 @@ pub struct HttpClient {}
 /// Performs an outbound HTTP request with an explicit caller-allocated response cap in bytes.
 /// Returns `Err(HostError.BufferTooSmall)` (`-ENOBUFS`) if the upstream response exceeds `max_response_bytes`.
 pub fn HttpClient.fetch_capped(_h: HttpClient, req: HttpRequest, max_response_bytes: u64) -> Result<HttpResponse, HostError> needs { WeirHost } {
-    if max_response_bytes == 0 {
+    if max_response_bytes == 0 || max_response_bytes > MAX_HTTP_BUFFER_BYTES {
         return .Err(HostError.InvalidInput)
     }
     let raw = std.json.encode<HttpRequest>(req)
@@ -377,6 +384,7 @@ priv fn host_error_code(err: HostError) -> i32 {
         HostError.AccessDenied => ERR_ACCES
         HostError.InvalidInput => ERR_INVAL
         HostError.BufferTooSmall => ERR_NOBUFS
+        HostError.Canceled => ERR_CANCELED
         HostError.HostFailure { code } => code
     }
 }

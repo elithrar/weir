@@ -537,14 +537,15 @@ priv fn is_reserved_worker_module(name: str) -> bool {
     name == "__lockdown.js" || name == "__bootstrap.js" || name == "interceptor.js"
 }
 
-/// Verifies a relative file path inside `sub` exists, is a regular non-symlink file, and
-/// resolves strictly beneath `resolved_sub`.
+/// Verifies a relative file path inside `sub` exists, is a regular non-symlink file within
+/// `max_bytes`, and resolves strictly beneath `resolved_sub`.
 priv fn resolve_contained_file(
     sub: str,
     resolved_sub: str,
     rel_path: str,
     interceptor_name: str,
     field_label: str,
+    max_bytes: u64,
 ) -> str needs { std.sys.Fs } fails { std.sys.IoError, ConfigError } {
     if !is_safe_rel_path(rel_path) {
         fail ConfigError { message: "interceptor '${interceptor_name}': invalid ${field_label} '${rel_path}'" }
@@ -556,6 +557,9 @@ priv fn resolve_contained_file(
     let st = std.sys.Fs.lstat(full_path)?
     if st.kind is .Symlink || !(st.kind is .File) {
         fail ConfigError { message: "interceptor '${interceptor_name}': ${field_label} file '${rel_path}' must be a regular file (symlinks forbidden)" }
+    }
+    if st.len > max_bytes {
+        fail ConfigError { message: "interceptor '${interceptor_name}': ${field_label} file '${rel_path}' (${st.len} bytes) exceeds ${max_bytes}-byte limit" }
     }
     let resolved = std.sys.Fs.resolve(full_path)?
     if !resolved.starts_with("${resolved_sub}/") {
@@ -621,6 +625,9 @@ pub fn load_interceptors_dir(dir: str) -> Map<str, LoadedInterceptor> needs { st
                 if m_st.kind is .Symlink {
                     fail ConfigError { message: "interceptor '${entry.name}': manifest.jsonc must not be a symlink" }
                 }
+                if m_st.len > 262_144 {
+                    fail ConfigError { message: "interceptor '${entry.name}': manifest.jsonc (${m_st.len} bytes) exceeds 256 KiB limit" }
+                }
                 let m_text = std.sys.Fs.read_text(manifest_path)?
                 let manifest = parse_manifest(m_text)?
                 if manifest.name != entry.name {
@@ -650,7 +657,8 @@ pub fn load_interceptors_dir(dir: str) -> Map<str, LoadedInterceptor> needs { st
                 }
 
                 let resolved_sub = std.sys.Fs.resolve(sub)?
-                let resolved_entry = resolve_contained_file(sub, resolved_sub, manifest.entry, manifest.name, "manifest.entry")?
+                let entry_max: u64 = if manifest.entry.ends_with(".wasm") { weir.wasm.MAX_WASM_BYTES } else { 2 * 1024 * 1024 }
+                let resolved_entry = resolve_contained_file(sub, resolved_sub, manifest.entry, manifest.name, "manifest.entry", entry_max)?
 
                 if manifest.entry.ends_with(".wasm") {
                     // Pure Wasm mode: Weir auto-generates the JSPI wrapper inside the Dynamic Worker.
@@ -676,7 +684,7 @@ pub fn load_interceptors_dir(dir: str) -> Map<str, LoadedInterceptor> needs { st
                     let wasm_sha: str = ""
                     let wasm_mod_name: str = ""
                     if !manifest.wasm.is_empty() {
-                        let resolved_wasm = resolve_contained_file(sub, resolved_sub, manifest.wasm, manifest.name, "manifest.wasm")?
+                        let resolved_wasm = resolve_contained_file(sub, resolved_sub, manifest.wasm, manifest.name, "manifest.wasm", weir.wasm.MAX_WASM_BYTES)?
                         let raw_wasm = std.sys.Fs.read(resolved_wasm)?
                         let _summary = weir.wasm.validate_wasm_binary(raw_wasm.view_of(), max_pages)?
                         wasm_sha = sha256_bytes_hex(raw_wasm.view_of())

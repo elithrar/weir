@@ -1036,6 +1036,94 @@ test "wasm binary validator enforces memory caps, forbids shared/multi/imported 
         weir.config.ConfigError { .. } => true
     }
     assert dup_err
+
+    // 9. Table bomb: (table 100000 funcref) rejected (100000 = 0xa0 0x8d 0x06)
+    let table_bomb: Vec<u8> = [
+        0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x04u8, 0x06u8, 0x01u8, 0x70u8, 0x00u8, 0xa0u8, 0x8du8, 0x06u8,
+    ]
+    let tbl_bomb_err: bool = try {
+        let _ = weir.wasm.validate_wasm_binary(table_bomb.view_of(), 256)?
+        false
+    } catch {
+        weir.config.ConfigError { .. } => true
+    }
+    assert tbl_bomb_err
+
+    // 10. table64 (flags = 0x04) rejected
+    let table64: Vec<u8> = [
+        0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x04u8, 0x04u8, 0x01u8, 0x70u8, 0x04u8, 0x01u8,
+    ]
+    let tbl64_err: bool = try {
+        let _ = weir.wasm.validate_wasm_binary(table64.view_of(), 256)?
+        false
+    } catch {
+        weir.config.ConfigError { .. } => true
+    }
+    assert tbl64_err
+
+    // 11. Start section (id = 8) forbidden
+    let start_sec: Vec<u8> = [
+        0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x08u8, 0x01u8, 0x00u8,
+    ]
+    let start_err: bool = try {
+        let _ = weir.wasm.validate_wasm_binary(start_sec.view_of(), 256)?
+        false
+    } catch {
+        weir.config.ConfigError { .. } => true
+    }
+    assert start_err
+
+    // 12. Out-of-order sections (Export=7 before Memory=5) rejected
+    let ooo_sec: Vec<u8> = [
+        0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x07u8, 0x01u8, 0x00u8,
+        0x05u8, 0x03u8, 0x01u8, 0x00u8, 0x01u8,
+    ]
+    let ooo_err: bool = try {
+        let _ = weir.wasm.validate_wasm_binary(ooo_sec.view_of(), 256)?
+        false
+    } catch {
+        weir.config.ConfigError { .. } => true
+    }
+    assert ooo_err
+
+    // 13. Compilation bomb: Type section declaring 50000 types (0xd0 0x86 0x03) rejected
+    let type_bomb: Vec<u8> = [
+        0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x03u8, 0xd0u8, 0x86u8, 0x03u8,
+    ]
+    let type_bomb_err: bool = try {
+        let _ = weir.wasm.validate_wasm_binary(type_bomb.view_of(), 256)?
+        false
+    } catch {
+        weir.config.ConfigError { .. } => true
+    }
+    assert type_bomb_err
+
+    // 14. Pure Wasm forbidden import (env.evil_fn) rejected by validate_pure_wasm_exports
+    let bad_imp_wasm: Vec<u8> = [
+        0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x05u8, 0x01u8, 0x60u8, 0x00u8, 0x01u8, 0x7fu8,
+        0x02u8, 0x0fu8, 0x01u8,
+            0x03u8, 0x65u8, 0x6eu8, 0x76u8,
+            0x07u8, 0x65u8, 0x76u8, 0x69u8, 0x6cu8, 0x5fu8, 0x66u8, 0x6eu8,
+            0x00u8, 0x00u8,
+        0x05u8, 0x03u8, 0x01u8, 0x00u8, 0x01u8,
+        0x07u8, 0x15u8, 0x02u8,
+            0x06u8, 0x6du8, 0x65u8, 0x6du8, 0x6fu8, 0x72u8, 0x79u8, 0x02u8, 0x00u8,
+            0x08u8, 0x77u8, 0x65u8, 0x69u8, 0x72u8, 0x5fu8, 0x70u8, 0x72u8, 0x65u8, 0x00u8, 0x00u8,
+    ]
+    let imp_summary = weir.wasm.validate_wasm_binary(bad_imp_wasm.view_of(), 256)?
+    let bad_imp_err: bool = try {
+        weir.wasm.validate_pure_wasm_exports(imp_summary, ["pre"], "evil-hook")?
+        false
+    } catch {
+        weir.config.ConfigError { .. } => true
+    }
+    assert bad_imp_err
 }
 
 test "wasm manifest validation rejects ambiguous entry+wasm and detects rebuilt wasm in fingerprint" {
