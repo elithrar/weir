@@ -351,67 +351,81 @@ amp config model-providers add-router custom-url --workspace \\
 
     <div class="osc-flow-panel">
       <div class="osc-flow-label"><span>FLOW</span></div>
-      <svg class="osc-flow-svg" viewBox="0 0 500 144" role="img" aria-label="Weir request flow: Client to Weir, branching to Inline then Upstream, and async Tap">
+      <svg class="osc-flow-svg" viewBox="0 0 620 184" role="img" aria-label="Weir request flow: Client sends Responses API into Weir (containing auth/core, inline interceptors, and tap interceptors), then inline interceptors forward to the inference provider">
         <defs>
           <marker id="osc-arrow" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
             <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--osc-muted)" />
           </marker>
         </defs>
 
-        <!-- Connectors (rounded oscilloscope paths) -->
-        <path class="osc-flow-edge" d="M 98 72 L 127 72" marker-end="url(#osc-arrow)" />
-        <path class="osc-flow-edge" d="M 200 72 L 216 72 Q 226 72 226 62 L 226 48 Q 226 38 236 38 L 253 38" marker-end="url(#osc-arrow)" />
-        <path class="osc-flow-edge" d="M 200 72 L 216 72 Q 226 72 226 82 L 226 96 Q 226 106 236 106 L 253 106" marker-end="url(#osc-arrow)" />
-        <path class="osc-flow-edge" d="M 344 38 L 375 38" marker-end="url(#osc-arrow)" />
+        <!-- Dotted Weir boundary enclosing auth/core + interceptors -->
+        <rect class="osc-flow-group" x="166" y="14" width="300" height="156" />
+        <rect class="osc-flow-group-bg" x="178" y="6" width="48" height="16" />
+        <text class="osc-flow-group-label" x="202" y="17.5">WEIR</text>
+
+        <!-- Incoming Responses API label + arrow -->
+        <text class="osc-flow-edge-label" x="125" y="77">RESPONSES</text>
+        <text class="osc-flow-edge-label" x="125" y="88">API</text>
+        <path class="osc-flow-edge" d="M 84 97 L 175 97" marker-end="url(#osc-arrow)" />
+
+        <!-- Branch connectors inside Weir -->
+        <path class="osc-flow-edge" d="M 280 97 L 294 97 Q 304 97 304 87 L 304 68 Q 304 58 314 58 L 323 58" marker-end="url(#osc-arrow)" />
+        <path class="osc-flow-edge" d="M 280 97 L 294 97 Q 304 97 304 107 L 304 122 Q 304 132 314 132 L 323 132" marker-end="url(#osc-arrow)" />
+
+        <!-- Outgoing arrow to Inference Provider -->
+        <path class="osc-flow-edge" d="M 452 58 L 495 58" marker-end="url(#osc-arrow)" />
 
         <!-- Node: CLIENT -->
         <g class="osc-flow-node">
-          <rect class="osc-flow-box" x="12" y="51" width="86" height="42" />
-          <line class="osc-flow-hi" x1="13" y1="52" x2="97" y2="52" />
-          <line class="osc-flow-hi" x1="13" y1="52" x2="13" y2="92" />
-          <line class="osc-flow-lo" x1="13" y1="92" x2="97" y2="92" />
-          <line class="osc-flow-lo" x1="97" y1="52" x2="97" y2="92" />
-          <text class="osc-flow-text" x="55" y="76.5">CLIENT</text>
+          <rect class="osc-flow-box" x="8" y="76" width="76" height="42" />
+          <line class="osc-flow-hi" x1="9" y1="77" x2="83" y2="77" />
+          <line class="osc-flow-hi" x1="9" y1="77" x2="9" y2="117" />
+          <line class="osc-flow-lo" x1="9" y1="117" x2="83" y2="117" />
+          <line class="osc-flow-lo" x1="83" y1="77" x2="83" y2="117" />
+          <text class="osc-flow-text" x="46" y="101.5">CLIENT</text>
         </g>
 
-        <!-- Node: WEIR -->
+        <!-- Node: AUTH/CORE -->
         <g class="osc-flow-node">
-          <rect class="osc-flow-box" x="132" y="51" width="68" height="42" />
-          <line class="osc-flow-hi" x1="133" y1="52" x2="199" y2="52" />
-          <line class="osc-flow-hi" x1="133" y1="52" x2="133" y2="92" />
-          <line class="osc-flow-lo" x1="133" y1="92" x2="199" y2="92" />
-          <line class="osc-flow-lo" x1="199" y1="52" x2="199" y2="92" />
-          <text class="osc-flow-text" x="166" y="76.5">WEIR</text>
+          <rect class="osc-flow-box" x="180" y="74" width="100" height="46" />
+          <line class="osc-flow-hi" x1="181" y1="75" x2="279" y2="75" />
+          <line class="osc-flow-hi" x1="181" y1="75" x2="181" y2="119" />
+          <line class="osc-flow-lo" x1="181" y1="119" x2="279" y2="119" />
+          <line class="osc-flow-lo" x1="279" y1="75" x2="279" y2="119" />
+          <text class="osc-flow-text osc-flow-text--sm" x="230" y="101">AUTH/CORE</text>
         </g>
 
-        <!-- Node: INLINE -->
+        <!-- Node: INLINE INTERCEPTORS -->
         <g class="osc-flow-node">
-          <rect class="osc-flow-box" x="258" y="17" width="86" height="42" />
-          <line class="osc-flow-hi" x1="259" y1="18" x2="343" y2="18" />
-          <line class="osc-flow-hi" x1="259" y1="18" x2="259" y2="58" />
-          <line class="osc-flow-lo" x1="259" y1="58" x2="343" y2="58" />
-          <line class="osc-flow-lo" x1="343" y1="18" x2="343" y2="58" />
-          <text class="osc-flow-text" x="301" y="42.5">INLINE</text>
+          <rect class="osc-flow-box" x="328" y="34" width="124" height="48" />
+          <line class="osc-flow-hi" x1="329" y1="35" x2="451" y2="35" />
+          <line class="osc-flow-hi" x1="329" y1="35" x2="329" y2="81" />
+          <line class="osc-flow-lo" x1="329" y1="81" x2="451" y2="81" />
+          <line class="osc-flow-lo" x1="451" y1="35" x2="451" y2="81" />
+          <text class="osc-flow-text osc-flow-text--sm" x="390" y="54">INLINE</text>
+          <text class="osc-flow-text osc-flow-text--sm" x="390" y="69">INTERCEPTORS</text>
         </g>
 
-        <!-- Node: TAP -->
+        <!-- Node: TAP INTERCEPTORS -->
         <g class="osc-flow-node">
-          <rect class="osc-flow-box" x="258" y="85" width="86" height="42" />
-          <line class="osc-flow-hi" x1="259" y1="86" x2="343" y2="86" />
-          <line class="osc-flow-hi" x1="259" y1="86" x2="259" y2="126" />
-          <line class="osc-flow-lo" x1="259" y1="126" x2="343" y2="126" />
-          <line class="osc-flow-lo" x1="343" y1="86" x2="343" y2="126" />
-          <text class="osc-flow-text" x="301" y="110.5">TAP</text>
+          <rect class="osc-flow-box" x="328" y="108" width="124" height="48" />
+          <line class="osc-flow-hi" x1="329" y1="109" x2="451" y2="109" />
+          <line class="osc-flow-hi" x1="329" y1="109" x2="329" y2="155" />
+          <line class="osc-flow-lo" x1="329" y1="155" x2="451" y2="155" />
+          <line class="osc-flow-lo" x1="451" y1="109" x2="451" y2="155" />
+          <text class="osc-flow-text osc-flow-text--sm" x="390" y="128">TAP</text>
+          <text class="osc-flow-text osc-flow-text--sm" x="390" y="143">INTERCEPTORS</text>
         </g>
 
-        <!-- Node: UPSTREAM -->
+        <!-- Node: INFERENCE PROVIDER -->
         <g class="osc-flow-node">
-          <rect class="osc-flow-box" x="380" y="17" width="108" height="42" />
-          <line class="osc-flow-hi" x1="381" y1="18" x2="487" y2="18" />
-          <line class="osc-flow-hi" x1="381" y1="18" x2="381" y2="58" />
-          <line class="osc-flow-lo" x1="381" y1="58" x2="487" y2="58" />
-          <line class="osc-flow-lo" x1="487" y1="18" x2="487" y2="58" />
-          <text class="osc-flow-text" x="434" y="42.5">UPSTREAM</text>
+          <rect class="osc-flow-box" x="500" y="34" width="110" height="48" />
+          <line class="osc-flow-hi" x1="501" y1="35" x2="609" y2="35" />
+          <line class="osc-flow-hi" x1="501" y1="35" x2="501" y2="81" />
+          <line class="osc-flow-lo" x1="501" y1="81" x2="609" y2="81" />
+          <line class="osc-flow-lo" x1="609" y1="35" x2="609" y2="81" />
+          <text class="osc-flow-text osc-flow-text--sm" x="555" y="54">INFERENCE</text>
+          <text class="osc-flow-text osc-flow-text--sm" x="555" y="69">PROVIDER</text>
         </g>
       </svg>
     </div>

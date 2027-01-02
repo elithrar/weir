@@ -249,9 +249,29 @@ summary:focus-visible {
 .osc-flow-svg {
   display: block;
   width: 100%;
-  max-width: 560px;
+  max-width: 660px;
   height: auto;
   margin: 0 auto;
+}
+
+.osc-flow-group {
+  fill: none;
+  stroke: var(--osc-edge);
+  stroke-width: 1.25;
+  stroke-dasharray: 4 3;
+}
+
+.osc-flow-group-bg {
+  fill: var(--osc-panel);
+}
+
+.osc-flow-group-label {
+  fill: var(--osc-level);
+  font-family: var(--osc-mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-anchor: middle;
 }
 
 .osc-flow-edge {
@@ -260,6 +280,14 @@ summary:focus-visible {
   stroke-width: 1.75;
   stroke-linecap: round;
   stroke-linejoin: round;
+}
+
+.osc-flow-edge-label {
+  fill: var(--osc-muted);
+  font-family: var(--osc-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.05em;
+  text-anchor: middle;
 }
 
 .osc-flow-box {
@@ -281,9 +309,14 @@ summary:focus-visible {
 .osc-flow-text {
   fill: var(--osc-ink);
   font-family: var(--osc-mono);
-  font-size: 13.5px;
+  font-size: 13px;
   letter-spacing: 0.04em;
   text-anchor: middle;
+}
+
+.osc-flow-text--sm {
+  font-size: 12px;
+  letter-spacing: 0.03em;
 }
 
 /* Scannable bullet lists */
