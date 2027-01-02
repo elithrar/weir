@@ -714,6 +714,60 @@ amp config model-providers add-router custom-url --workspace \\
     </div>
   </section>
 
+  <!-- 7. ISOLATION MODEL -->
+  <section class="osc-section" id="isolation-model">
+    <div class="osc-section-head">
+      <h2>7. Isolation Model</h2>
+    </div>
+    <p>
+      Most LLM gateways force a trade-off between no custom code and running hooks inside the
+      gateway process.
+    </p>
+    <p>
+      Weir runs each interceptor in its own workerd V8 isolate with host-enforced capabilities, so
+      teams can ship hooks without touching upstream keys or restarting the proxy:
+    </p>
+
+    <div class="osc-table-wrap" tabindex="0">
+      <table class="isolate osc-table-compare">
+        <thead>
+          <tr>
+            <th>Approach</th>
+            <th>Boundary</th>
+            <th>Secrets &amp; Egress</th>
+            <th>Hooks &amp; Reload</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr class="bg-kumo-tint">
+            <th scope="row"><strong>Weir</strong></th>
+            <td>Per-hook workerd V8 isolate with memory and timeout caps.</td>
+            <td>Default-deny. Host injects secrets and enforces egress allowlists.</td>
+            <td>Full JS/TS for auth, inline streams, and async taps. Hot-swaps in ms.</td>
+          </tr>
+          <tr>
+            <th scope="row"><strong>In-process hooks</strong></th>
+            <td>Shared gateway process and memory space.</td>
+            <td>Shares proxy env, upstream keys, and host network.</td>
+            <td>Full host language, but a bad hook can take down the proxy. Restart to update.</td>
+          </tr>
+          <tr>
+            <th scope="row"><strong>Restricted snippets</strong></th>
+            <td>Embedded script subset with no imports or modules.</td>
+            <td>Limited HTTP helpers. Credentials live inside hook code.</td>
+            <td>Pre/post guardrails only. No auth exchange or async stream taps.</td>
+          </tr>
+          <tr>
+            <th scope="row"><strong>Hosted routers</strong></th>
+            <td>No user code on the gateway request path.</td>
+            <td>Provider-managed plugins and one-way telemetry webhooks.</td>
+            <td>Fixed built-in transforms. Custom hooks must run client-side.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
   <!-- WHAT IS A WEIR? -->
   <section class="osc-section" id="what-is-a-weir">
     <div class="osc-section-head">

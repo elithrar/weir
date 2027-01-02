@@ -504,8 +504,28 @@ code {
   margin: 0.75rem 0 1rem 0;
 }
 
+.osc-table-wrap:focus-visible {
+  outline: 2px solid var(--osc-focus);
+  outline-offset: 2px;
+}
+
 table.isolate {
   width: 100%;
+}
+
+table.isolate.osc-table-compare tbody th,
+table.isolate.osc-table-compare tbody td {
+  vertical-align: top;
+}
+
+table.isolate.osc-table-compare tbody th {
+  white-space: nowrap;
+}
+
+@media (max-width: 720px) {
+  table.isolate.osc-table-compare {
+    min-width: 38rem;
+  }
 }
 
 .osc-callout {
