@@ -46,12 +46,45 @@
       "items": {
         "$ref": "#/$defs/RuleConfig"
       }
+    },
+    "interceptor_grants": {
+      "type": "object",
+      "description": "Ops-controlled allowlist scoping which host secrets (secret:<name>) and host crypto keys each named interceptor may access.",
+      "default": {},
+      "additionalProperties": {
+        "$ref": "#/$defs/InterceptorGrant"
+      }
     }
   },
   "$defs": {
+    "InterceptorGrant": {
+      "type": "object",
+      "description": "Explicit ops-side grant of host secrets and host-managed crypto keys for one named interceptor.",
+      "additionalProperties": false,
+      "properties": {
+        "secrets": {
+          "type": "array",
+          "default": [],
+          "description": "Allowed secret:<name> references this interceptor may bind in manifest.capabilities.http.credentials.",
+          "items": {
+            "type": "string",
+            "pattern": "^secret:.+$"
+          }
+        },
+        "crypto_keys": {
+          "type": "array",
+          "default": [],
+          "description": "Allowed key names this interceptor may bind in manifest.capabilities.crypto.keys.",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
     "ServerConfig": {
       "type": "object",
-      "description": "Static boot-time HTTP ingress and runtime budget settings (restart required on change).",
+      "description": "Static boot-time HTTP ingress and runtime budget settings (restart required on change; inline_budget_ms and media_ipc_max_field_bytes hot-reload).",
       "additionalProperties": false,
       "properties": {
         "listen": {
@@ -67,7 +100,8 @@
         "workerd_socket": {
           "type": "string",
           "default": "",
-          "description": "Optional Unix domain socket path for workerd IPC."
+          "maxLength": 0,
+          "description": "Reserved for future Unix domain socket workerd IPC (must be empty; use workerd_addr with authenticated loopback IPC)."
         },
         "admin_socket": {
           "type": "string",
@@ -118,7 +152,7 @@
         "external": {
           "type": "boolean",
           "default": false,
-          "description": "When true, connect to an externally managed workerd process instead of supervising one."
+          "description": "When true, connect to an externally managed workerd process instead of supervising one (requires WEIR_IPC_TOKEN >= 32 chars)."
         },
         "dispatcher_path": {
           "type": "string",
@@ -136,7 +170,7 @@
           "description": "CIDR ranges always blocked from interceptor outbound HTTP requests (e.g. cloud metadata and link-local).",
           "items": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[0-9a-fA-F.:]+/[0-9]+$"
           }
         },
         "isolate_memory_mb": {
@@ -167,12 +201,23 @@
           "type": "boolean",
           "default": true,
           "description": "Record SHA-256 payload hashes in audit and telemetry records."
+        },
+        "metrics_bearer_token_ref": {
+          "type": "string",
+          "default": "",
+          "pattern": "^(|(env|file):.+)$",
+          "description": "Optional secret reference (env:VAR or file:/path) required as Authorization: Bearer <token> on GET /metrics."
+        },
+        "metrics_public": {
+          "type": "boolean",
+          "default": false,
+          "description": "Explicitly allow unauthenticated GET /metrics on non-loopback listeners (default false; loopback listeners remain accessible locally)."
         }
       }
     },
     "KeyFingerprintEntry": {
       "type": "object",
-      "description": "Static identity mapping for a pass-through API key fingerprint (sha256(key)[0..12]).",
+      "description": "Static identity mapping for a >= 128-bit hex key fingerprint (HMAC-SHA256 with WEIR_FINGERPRINT_KEY or SHA-256).",
       "additionalProperties": false,
       "required": ["user"],
       "properties": {
@@ -218,7 +263,8 @@
         "jwks_url": {
           "type": "string",
           "default": "",
-          "description": "Optional JWKS URL metadata for the issuer."
+          "maxLength": 0,
+          "description": "Reserved; remote JWKS fetching is not implemented yet (leave empty and use key_ref)."
         },
         "audience": {
           "type": "string",
@@ -238,7 +284,7 @@
         "fail_closed": {
           "type": "boolean",
           "default": true,
-          "description": "Reject requests when a token from this issuer fails verification."
+          "description": "Reject unauthenticated requests and invalid/expired JWTs with HTTP 401."
         }
       }
     },
@@ -259,7 +305,10 @@
         "key_fingerprints": {
           "type": "object",
           "default": {},
-          "description": "Map of 12-hex-char SHA-256 key fingerprints to principals and groups.",
+          "description": "Map of >= 32-hex-char (128+ bit) key fingerprints to principals and groups, matched in constant time.",
+          "propertyNames": {
+            "pattern": "^[0-9a-fA-F]{32,64}$"
+          },
           "additionalProperties": {
             "$ref": "#/$defs/KeyFingerprintEntry"
           }
@@ -287,7 +336,8 @@
         "base_url": {
           "type": "string",
           "default": "",
-          "description": "Upstream provider base URL."
+          "pattern": "^https?://\\S+$",
+          "description": "Upstream provider base URL (https:// required unless allow_insecure_http is true)."
         },
         "protocol": {
           "type": "string",
@@ -307,11 +357,12 @@
           "type": "string",
           "enum": ["passthrough", "managed", "exchange"],
           "default": "passthrough",
-          "description": "Credential handling mode: passthrough forwards caller credentials, managed injects credential_ref, exchange uses auth interceptor output."
+          "description": "Credential handling mode: passthrough forwards protocol-native caller credentials, managed injects credential_ref, exchange requires auth interceptor output."
         },
         "credential_ref": {
           "type": "string",
           "default": "",
+          "pattern": "^(|(env|file):.+)$",
           "description": "Secret reference for managed upstreams (e.g. env:ANTHROPIC_API_KEY or file:/run/secrets/token)."
         },
         "region": {
@@ -322,7 +373,17 @@
         "stamp_upstream_user_hash": {
           "type": "boolean",
           "default": false,
-          "description": "When true, stamp a SHA-256 user/key hash onto upstream requests for audit correlation."
+          "description": "When true, stamp a host-salted keyed HMAC user identifier onto upstream JSON requests for audit correlation."
+        },
+        "allow_anonymous": {
+          "type": "boolean",
+          "default": false,
+          "description": "Explicit opt-in allowing unauthenticated callers to use a managed or exchange upstream (default false; fail-closed 401)."
+        },
+        "allow_insecure_http": {
+          "type": "boolean",
+          "default": false,
+          "description": "Explicit opt-in permitting plaintext http:// base_url for local/test upstreams (default false; https:// required)."
         }
       }
     },

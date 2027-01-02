@@ -8,6 +8,7 @@
     "http": {
       "enabled": true,
       "allow_inline": false,
+      "allow_http": true,
       "allowed_methods": ["POST"],
       "allowed_hosts": ["127.0.0.1:8123", "clickhouse.internal:8443"],
       "max_requests": 1,

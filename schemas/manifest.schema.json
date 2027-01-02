@@ -64,9 +64,26 @@
         }
       }
     },
+    "AuthCap": {
+      "type": "object",
+      "description": "Default-deny raw credential visibility for auth-stage interceptors. When omitted or false, auth hooks see only key_fingerprint and baseline.",
+      "additionalProperties": false,
+      "properties": {
+        "read_admission_token": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow this auth interceptor to read the gateway admission header (e.g. x-weir-api-key)."
+        },
+        "read_upstream_authorization": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow this auth interceptor to read the raw caller Authorization header."
+        }
+      }
+    },
     "HttpCap": {
       "type": "object",
-      "description": "Host-enforced EgressProxy HTTP capability. When enabled is false, workerd sets globalOutbound to null.",
+      "description": "Host-enforced EgressProxy HTTP capability. When enabled is false, workerd sets globalOutbound to null. Defaults to HTTPS-only.",
       "additionalProperties": false,
       "properties": {
         "enabled": {
@@ -78,6 +95,11 @@
           "type": "boolean",
           "default": false,
           "description": "Permit this HTTP-enabled interceptor to run in inline stages. Keep false for tap-only exporters and classifiers."
+        },
+        "allow_http": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow plaintext http:// egress to allowed_hosts (default false; https:// only). Host credentials are never injected over plaintext http://."
         },
         "allowed_methods": {
           "type": "array",
@@ -91,7 +113,7 @@
         "allowed_hosts": {
           "type": "array",
           "default": [],
-          "description": "Exact hostnames or host:port targets allowed by EgressProxy. Required and non-empty when http.enabled is true.",
+          "description": "Exact hostnames (default port only) or host:port targets allowed by EgressProxy. Required and non-empty when http.enabled is true.",
           "items": {
             "type": "string",
             "minLength": 1
@@ -112,10 +134,10 @@
         "credentials": {
           "type": "object",
           "default": {},
-          "description": "Host-injected Authorization secret references keyed by allowed hostname (e.g. secret:cf_workers_ai_token).",
+          "description": "Host-injected Authorization secret references keyed by allowed hostname. Must use secret:<name> (env:/file: forbidden) and be explicitly granted in weir.jsonc interceptor_grants.",
           "additionalProperties": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^secret:.+$"
           }
         }
       },
@@ -152,7 +174,7 @@
         "keys": {
           "type": "array",
           "default": [],
-          "description": "Named host-side HMAC/tokenization keys exposed via env.CRYPTO (raw key material never enters V8).",
+          "description": "Named host-side HMAC/tokenization keys exposed via env.CRYPTO (must be granted in weir.jsonc interceptor_grants; raw key material never enters V8).",
           "items": {
             "type": "string",
             "minLength": 1
@@ -168,10 +190,13 @@
         "telemetry": {
           "$ref": "#/$defs/TelemetryCap"
         },
+        "auth": {
+          "$ref": "#/$defs/AuthCap"
+        },
         "mutate": {
           "type": "boolean",
           "default": false,
-          "description": "Allow request/response mutations and aborts. When false, mutations are dropped."
+          "description": "Allow request/response mutations, auth decisions, and aborts. When false, mutations and auth allow/reject decisions are dropped."
         },
         "http": {
           "$ref": "#/$defs/HttpCap"

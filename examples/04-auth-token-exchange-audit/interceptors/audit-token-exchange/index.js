@@ -29,7 +29,7 @@ export default {
       user: auditId,
       groups: ["enterprise-prod", "audited"],
       upstream_auth_header: "authorization",
-      upstream_auth_value: req.authorization_header || "Bearer exchanged-upstream-key",
+      upstream_auth_value: "Bearer exchanged-upstream-key",
     });
   },
 };

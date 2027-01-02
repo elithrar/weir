@@ -543,14 +543,29 @@ pub fn rewrite_model_if_needed(raw_body: str, orig_model: str, effective_model: 
 }
 
 /// Stamps `"user":"<hash>"` into an OpenAI-compatible JSON body when `stamp_upstream_user_hash` is true.
+/// Parses JSON to check for an existing top-level `"user"` field (ignoring mentions inside prompt text)
+/// and handles empty objects (`{}`) cleanly.
 pub fn stamp_user_hash_if_enabled(raw_body: str, user_hash: str, enabled: bool) -> str {
     if !enabled || user_hash.is_empty() {
         return raw_body.clone()
     }
     let trimmed = raw_body.trim()
-    if trimmed.len() >= 2 && trimmed.starts_with("{") && trimmed.ends_with("}") && !trimmed.contains("\"user\"") {
+    let val = std.json.Value.parse(trimmed) catch {
+        std.json.Bad { .. } => return raw_body.clone()
+    }
+    if !val.is_object() {
+        return raw_body.clone()
+    }
+    if val.get_view("user").is_some() {
+        return raw_body.clone()
+    }
+    let enc_hash = std.json.encode<str>(user_hash)
+    if val.len() == 0 {
+        return "{\"user\":${enc_hash}}"
+    }
+    if trimmed.len() >= 2 && trimmed.ends_with("}") {
         let inner = trimmed[0..trimmed.len() - 1].clone()
-        return "${inner},\"user\":\"${user_hash}\"}"
+        return "${inner},\"user\":${enc_hash}}"
     }
     raw_body.clone()
 }

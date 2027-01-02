@@ -39,5 +39,10 @@
         }
       ]
     }
-  ]
+  ],
+  "interceptor_grants": {
+    "clef-classifier": {
+      "secrets": ["secret:cf_workers_ai_token"]
+    }
+  }
 }

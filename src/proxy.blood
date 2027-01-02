@@ -1,12 +1,18 @@
 namespace weir.proxy
 
 /// Shared hot-reloadable gateway runtime state.
+/// Intentionally does not derive `Show` so `ipc_token`, `audit_salt`, and `jwt_issuers` never leak.
 pub struct GatewayState {
     pub config_path: str
     pub config: weir.config.WeirConfig
     pub interceptors: Map<str, weir.config.LoadedInterceptor>
+    pub jwt_issuers: Vec<weir.auth.LoadedJwtIssuer> = []
     pub last_config_sha: str
     pub last_interceptors_sha: str
+    pub last_secrets_sha: str = ""
+    pub ipc_token: str = ""
+    pub audit_salt: str = ""
+    pub listen_host: str = "127.0.0.1"
 }
 
 /// Computes a combined content fingerprint across all loaded interceptors for hot-reload detection.
@@ -41,8 +47,8 @@ pub fn resolve_interceptors_dir(config_path: str, interceptors_dir: str) -> str 
     }
 }
 
-/// Loads and validates `weir.jsonc` + `interceptors/` from disk.
-pub fn load_state(config_path: str) -> GatewayState needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, weir.config.ConfigError } {
+/// Loads and validates `weir.jsonc`, `interceptors/`, and provisioned JWT issuer keys from disk.
+pub fn load_state(config_path: str) -> GatewayState needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, weir.config.ConfigError } {
     let raw_cfg = std.sys.Fs.read_text(config_path)?
     let cfg = weir.config.parse_config(raw_cfg)?
     let dir = resolve_interceptors_dir(config_path, cfg.server.interceptors_dir)
@@ -61,19 +67,28 @@ pub fn load_state(config_path: str) -> GatewayState needs { std.sys.Fs } fails {
         fail weir.config.ConfigError { message: "validation failed:\n  - ${joined}" }
     }
 
+    let jwt_issuers = weir.auth.load_jwt_issuers(cfg.auth.jwt_issuers)?
     let i_sha = interceptors_fingerprint(loaded)
+    let s_sha = weir.config.secrets_fingerprint(cfg)
+    let (lhost, _lport) = weir.config.parse_host_port(cfg.server.listen) catch {
+        weir.config.ConfigError { .. } => ("127.0.0.1", 8787u16)
+    }
+
     GatewayState {
         config_path: config_path.clone(),
         config: move cfg,
         interceptors: move loaded,
+        jwt_issuers: move jwt_issuers,
         last_config_sha: weir.config.sha256_hex(raw_cfg),
         last_interceptors_sha: move i_sha,
+        last_secrets_sha: move s_sha,
+        listen_host: move lhost,
     }
 }
 
-/// Checks disk for config or interceptor changes and atomically updates `state` if valid.
-/// Retains previous known-good config on validation failure and flags static changes.
-pub fn try_hot_reload(mut state: GatewayState, m: weir.telemetry.WeirMetrics) needs { std.sys.Fs, std.sys.Stdio } {
+/// Checks disk for config, interceptor, or `file:*` secret changes and atomically updates `state`
+/// if valid. Retains previous known-good config and keys on validation failure.
+pub fn try_hot_reload(mut state: GatewayState, m: weir.telemetry.WeirMetrics) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let raw_cfg = std.sys.Fs.read_text(state.config_path) catch {
         std.sys.IoError { .. } => return
         std.Malformed { .. } => return
@@ -100,7 +115,10 @@ pub fn try_hot_reload(mut state: GatewayState, m: weir.telemetry.WeirMetrics) ne
         }
     }
     let new_i_sha = interceptors_fingerprint(probe_loaded)
-    if new_cfg_sha == state.last_config_sha && new_i_sha == state.last_interceptors_sha {
+    let cur_sec_sha = weir.config.secrets_fingerprint(state.config)
+    if new_cfg_sha == state.last_config_sha
+        && new_i_sha == state.last_interceptors_sha
+        && cur_sec_sha == state.last_secrets_sha {
         return
     }
 
@@ -132,26 +150,48 @@ pub fn try_hot_reload(mut state: GatewayState, m: weir.telemetry.WeirMetrics) ne
         return
     }
 
+    let new_jwt_issuers = weir.auth.load_jwt_issuers(new_cfg.auth.jwt_issuers) catch {
+        weir.config.ConfigError { message } => {
+            m.reload_errors.inc()
+            std.sys.Stdio.eprintln("[weir] hot-reload rejected (keeping previous JWT keys): ${message}")
+            return
+        }
+    }
+
     if weir.config.static_config_changed(state.config, new_cfg) {
         m.restart_required.set(1)
         std.sys.Stdio.eprintln("[weir] warning: static boot config changed; restart required to apply server/workerd/telemetry updates")
     }
 
-    // Preserve static boot settings while swapping dynamic routes/auth/upstreams/rules
+    // Preserve static boot settings while hot-applying dynamic knobs (`inline_budget_ms`,
+    // `media_ipc_max_field_bytes`, `auth`, `upstreams`, `model_routes`, `rules`, `interceptor_grants`).
+    let merged_server = state.config.server.clone()
+    merged_server.inline_budget_ms = new_cfg.server.inline_budget_ms
+    merged_server.media_ipc_max_field_bytes = new_cfg.server.media_ipc_max_field_bytes
+
     let merged = weir.config.WeirConfig {
-        server: state.config.server.clone(),
+        server: move merged_server,
         workerd: state.config.workerd.clone(),
         telemetry: state.config.telemetry.clone(),
         auth: new_cfg.auth.clone(),
         upstreams: new_cfg.upstreams.clone(),
         model_routes: new_cfg.model_routes.clone(),
         rules: new_cfg.rules.clone(),
+        interceptor_grants: new_cfg.interceptor_grants.clone(),
+    }
+    let new_sec_sha = weir.config.secrets_fingerprint(merged)
+    let ji: u64 = 0
+    while ji < state.jwt_issuers.len() {
+        std.crypto.Wipe.wipe_in_place(mut state.jwt_issuers[ji].key_bytes)
+        ji += 1
     }
     state.config = move merged
     state.interceptors = move probe_loaded
+    state.jwt_issuers = move new_jwt_issuers
     state.last_config_sha = move new_cfg_sha
     state.last_interceptors_sha = move new_i_sha
-    std.sys.Stdio.eprintln("[weir] hot-reloaded config and interceptors cleanly")
+    state.last_secrets_sha = move new_sec_sha
+    std.sys.Stdio.eprintln("[weir] hot-reloaded config, interceptors, and file secrets cleanly")
 }
 
 /// Main HTTP request handler for Weir inference proxy, pass-through, and observability endpoints.
@@ -169,8 +209,32 @@ pub fn handle_request(
             .with_content_type("application/json")
     }
     if path_str == "/metrics" {
+        let auth_hdr = req.header("authorization") ?? ""
+        let m_status = weir.auth.verify_metrics_auth(auth_hdr, state.config, state.listen_host)
+        if m_status == 401 {
+            return json_error(401, "metrics_unauthorized", "Valid metrics bearer token required")
+                .with_header("www-authenticate", "Bearer")
+        }
+        if m_status == 403 {
+            return json_error(403, "metrics_forbidden", "Metrics endpoint is disabled on non-loopback listeners without a token")
+        }
+        if m_status != 200 {
+            return json_error(503, "metrics_unavailable", "Metrics bearer token is not provisioned")
+        }
         return http.Response.text(200, m.export_prometheus())
             .with_content_type("text/plain; version=0.0.4; charset=utf-8")
+    }
+
+    let lower_path = std.text.ascii_lower_str(path_str)
+    if path_str.contains("..")
+        || path_str.contains("\\")
+        || path_str.contains("\r")
+        || path_str.contains("\n")
+        || path_str.contains("\0")
+        || lower_path.contains("%2e%2e")
+        || lower_path.contains("%2f")
+        || lower_path.contains("%5c") {
+        return json_error(400, "invalid_path", "Request path contains forbidden traversal or control characters")
     }
 
     let cfg = state.config
@@ -208,9 +272,31 @@ pub fn handle_request(
     }
     let up = up_view.to_owned()
 
+    // Reject path/query traversal in model identifiers before URL interpolation or routing
+    let is_url_model_proto = up.protocol == "gemini"
+        || up.protocol == "vertex_model_garden"
+        || up.protocol == "bedrock_converse"
+    if !target.effective_model.is_empty() && !is_safe_model_segment(target.effective_model, !is_url_model_proto) {
+        return json_error(400, "invalid_model", "Model identifier contains forbidden characters")
+    }
+
     // Extract credentials with dual-header split & anti-leak policy
     let creds = weir.auth.extract_credentials(req, cfg)
-    let baseline = weir.auth.resolve_baseline_principal(creds, cfg, up.auth_mode)
+    let base_res = weir.auth.resolve_baseline_principal(
+        creds,
+        cfg,
+        state.jwt_issuers,
+        up.auth_mode,
+        state.audit_salt,
+    )
+    if base_res.reject_status >= 400 {
+        return json_error(base_res.reject_status, "auth_rejected", base_res.reject_reason)
+    }
+
+    let baseline = base_res.principal
+    let authenticated: bool = base_res.authenticated
+    let jwt_verified_from = base_res.jwt_verified_from
+
     let chain = weir.rules.match_rules(
         cfg.rules,
         path_str,
@@ -223,22 +309,26 @@ pub fn handle_request(
     let auth_hook_opt: Option<weir.auth.AuthHookOutcome> = .None
     let principal = baseline.clone()
 
-    // Stage 1: Optional Auth interceptors (allow / reject / abstain)
-    if chain.auth_steps.len() > 0 {
-        let wire_auth = weir.workerd.resolve_wire_steps(chain.auth_steps, state.interceptors)
-        if wire_auth.len() > 0 {
+    // Stage 1: Optional Auth interceptors (inline + tap) with explicit credential capability gating
+    if chain.auth_inline.len() > 0 || chain.auth_tap.len() > 0 {
+        let wire_auth_inline = weir.workerd.resolve_wire_steps(chain.auth_inline, state.interceptors, cfg.interceptor_grants)
+        let wire_auth_tap = weir.workerd.resolve_wire_steps(chain.auth_tap, state.interceptors, cfg.interceptor_grants)
+        if wire_auth_inline.len() > 0 || wire_auth_tap.len() > 0 {
+            let allow_adm = any_reads_admission(wire_auth_inline) || any_reads_admission(wire_auth_tap)
+            let allow_up_auth = any_reads_upstream_auth(wire_auth_inline) || any_reads_upstream_auth(wire_auth_tap)
             let auth_req = weir.workerd.AuthDispatchRequest {
                 route: path_str.clone(),
                 upstream: target.upstream_name.clone(),
                 key_fingerprint: baseline.key_fingerprint.clone(),
-                authorization_header: creds.authorization_header.clone(),
-                admission_token: creds.admission_token.clone(),
-                baseline: baseline.clone(),
-                steps: move wire_auth,
+                authorization_header: if allow_up_auth { creds.authorization_header.clone() } else { "" },
+                admission_token: if allow_adm { creds.admission_token.clone() } else { "" },
+                baseline: weir.auth.principal_for_ipc(baseline),
+                inline_steps: move wire_auth_inline,
+                tap_steps: move wire_auth_tap,
             }
             let t0 = std.perf.now_ns()
             let auth_res: Option<weir.workerd.AuthDispatchResponse> = try {
-                .Some(weir.workerd.dispatch_auth(cfg.server.workerd_addr, auth_req, m)?)
+                .Some(weir.workerd.dispatch_auth(cfg.server.workerd_addr, state.ipc_token, auth_req, m)?)
             } catch {
                 http.ClientError.Request { kind, .. } => {
                     std.sys.Stdio.eprintln("[weir] auth dispatch client request error: ${std.text.show(kind)}")
@@ -246,6 +336,10 @@ pub fn handle_request(
                 }
                 http.ClientError.Response { status, .. } => {
                     std.sys.Stdio.eprintln("[weir] auth dispatch client response error status=${status}")
+                    .None
+                }
+                weir.workerd.DispatchError { status, .. } => {
+                    std.sys.Stdio.eprintln("[weir] auth dispatch IPC error status=${status}")
                     .None
                 }
                 std.json.Bad { .. } => {
@@ -266,8 +360,11 @@ pub fn handle_request(
                         upstream_auth_header: ar.upstream_auth_header.clone(),
                         upstream_auth_value: ar.upstream_auth_value.clone(),
                     }
-                    let applied = weir.auth.apply_auth_hook(baseline, hook_out)
+                    let applied = weir.auth.apply_auth_hook(baseline, hook_out, state.audit_salt)
                     if applied is .Some(next_p) {
+                        if ar.decision == "allow" {
+                            authenticated = true
+                        }
                         principal = move next_p
                         auth_hook_opt = .Some(move hook_out)
                         // Re-evaluate rules with enriched principal groups
@@ -285,11 +382,23 @@ pub fn handle_request(
                     }
                 }
                 .None => {
-                    if any_fail_closed(chain.auth_steps) {
-                        return json_error(503, "auth_interceptor_unavailable", "Auth interceptor failed (fail_closed)")
+                    if any_fail_closed(chain.auth_inline) {
+                        return json_error(503, "auth_interceptor_unavailable", "Auth interceptor failed")
                     }
                 }
             }
+        }
+    }
+
+    // Fail-closed authentication gate after Stage 0 + Stage 1:
+    // - If any `fail_closed` JWT issuer is configured, unauthenticated requests are rejected.
+    // - Managed and exchange upstreams require an authenticated principal unless `allow_anonymous=true`.
+    if !authenticated {
+        if weir.auth.any_fail_closed_issuer(cfg.auth.jwt_issuers) {
+            return json_error(401, "auth_required", "Authentication required")
+        }
+        if (up.auth_mode == "managed" || up.auth_mode == "exchange") && !up.allow_anonymous {
+            return json_error(401, "auth_required", "Authentication required for upstream '${target.upstream_name}'")
         }
     }
 
@@ -307,8 +416,8 @@ pub fn handle_request(
     }
 
     if !is_binary_req && (chain.pre_inline.len() > 0 || chain.pre_tap.len() > 0) {
-        let w_inline = weir.workerd.resolve_wire_steps(chain.pre_inline, state.interceptors)
-        let w_tap = weir.workerd.resolve_wire_steps(chain.pre_tap, state.interceptors)
+        let w_inline = weir.workerd.resolve_wire_steps(chain.pre_inline, state.interceptors, cfg.interceptor_grants)
+        let w_tap = weir.workerd.resolve_wire_steps(chain.pre_tap, state.interceptors, cfg.interceptor_grants)
         if w_inline.len() > 0 || w_tap.len() > 0 {
             let (sanitized_raw, omitted) = weir.ir.sanitize_media_for_ipc(effective_body, cfg.server.media_ipc_max_field_bytes)
             media_ipc_sanitized = omitted
@@ -323,14 +432,14 @@ pub fn handle_request(
             }
             let pre_req = weir.workerd.PreDispatchRequest {
                 request: move ipc_canon,
-                principal: principal.clone(),
+                principal: weir.auth.principal_for_ipc(principal),
                 inline_budget_ms: cfg.server.inline_budget_ms,
                 inline_steps: move w_inline,
                 tap_steps: move w_tap,
             }
             let t0 = std.perf.now_ns()
             let pre_res: Option<weir.workerd.PreDispatchResponse> = try {
-                .Some(weir.workerd.dispatch_pre(cfg.server.workerd_addr, pre_req, m)?)
+                .Some(weir.workerd.dispatch_pre(cfg.server.workerd_addr, state.ipc_token, pre_req, m)?)
             } catch {
                 http.ClientError.Request { .. } => {
                     std.sys.Stdio.eprintln("[weir] pre dispatch client request error")
@@ -338,6 +447,10 @@ pub fn handle_request(
                 }
                 http.ClientError.Response { status, .. } => {
                     std.sys.Stdio.eprintln("[weir] pre dispatch client response error status=${status}")
+                    .None
+                }
+                weir.workerd.DispatchError { status, .. } => {
+                    std.sys.Stdio.eprintln("[weir] pre dispatch IPC error status=${status}")
                     .None
                 }
                 std.json.Bad { .. } => {
@@ -373,7 +486,7 @@ pub fn handle_request(
                 }
                 .None => {
                     if any_fail_closed(chain.pre_inline) {
-                        return json_error(503, "pre_interceptor_unavailable", "Pre-inference interceptor failed (fail_closed)")
+                        return json_error(503, "pre_interceptor_unavailable", "Pre-inference interceptor failed")
                     }
                 }
             }
@@ -381,11 +494,24 @@ pub fn handle_request(
     }
 
     // Stage 3: Upstream dispatch (zero-loss native/binary pass-through or cross-provider translation)
-    let up_auth = weir.auth.resolve_upstream_auth(up, creds, auth_hook_opt)
+    let up_auth = weir.auth.resolve_upstream_auth(up, creds, auth_hook_opt, jwt_verified_from)
+    if up.auth_mode == "exchange" && (up_auth.auth_source != "exchange" || up_auth.header_value.is_empty()) {
+        return json_error(401, "token_exchange_required", "Auth token exchange did not supply an upstream credential")
+    }
+
+    let effective_query = if up.auth_mode == "managed" || up.auth_mode == "exchange" {
+        strip_query_param(query_str, "key")
+    } else {
+        query_str.clone()
+    }
     let same_protocol = protocols_compatible(ingress_proto, up.protocol) || is_binary_req
-    let upstream_path = build_upstream_path(path_str, query_str, target.upstream_name, ingress_proto, up.protocol, target.effective_model, canon_req.stream, is_binary_req)
+    let upstream_path = build_upstream_path(path_str, effective_query, target.upstream_name, ingress_proto, up.protocol, target.effective_model, canon_req.stream, is_binary_req)
     let upstream_url = join_base_url(up.base_url, upstream_path)
+    if !is_allowed_upstream_url(upstream_url, up.allow_insecure_http) {
+        return json_error(502, "upstream_url_blocked", "Upstream URL violates transport security policy")
+    }
     let max_resp_bytes: u64 = cfg.server.max_body_mb * 1024 * 1024
+    let metric_model = weir.rules.normalize_metric_model(cfg, raw_proj.model)
 
     let c_req = if is_binary_req {
         let raw_vec: Vec<u8> = []
@@ -429,8 +555,8 @@ pub fn handle_request(
 
     // Preserve binary media responses (images, video, audio, PDF, octet-stream) bit-for-bit
     if up_text_opt.is_none() {
-        m.record_inline_ttft(target.upstream_name, target.effective_model, inline_overhead_ms)
-        m.record_upstream(target.upstream_name, target.effective_model, up_auth.auth_source, upstream_ttft_ms, 0, 0)
+        m.record_inline_ttft(target.upstream_name, metric_model, inline_overhead_ms)
+        m.record_upstream(target.upstream_name, metric_model, up_auth.auth_source, upstream_ttft_ms, 0, 0)
         let out_bytes: Vec<u8> = []
         out_bytes.push_bytes(up_raw_bytes)
         let bin_r = http.Response.bytes(up_status, move out_bytes)
@@ -495,8 +621,8 @@ pub fn handle_request(
     }
 
     if chain.post_inline.len() > 0 || chain.post_tap.len() > 0 {
-        let w_inline = weir.workerd.resolve_wire_steps(chain.post_inline, state.interceptors)
-        let w_tap = weir.workerd.resolve_wire_steps(chain.post_tap, state.interceptors)
+        let w_inline = weir.workerd.resolve_wire_steps(chain.post_inline, state.interceptors, cfg.interceptor_grants)
+        let w_tap = weir.workerd.resolve_wire_steps(chain.post_tap, state.interceptors, cfg.interceptor_grants)
         if w_inline.len() > 0 || w_tap.len() > 0 {
             // Sanitize any large base64 media in non-SSE JSON responses before IPC
             let ipc_events: Vec<weir.ir.CanonicalEvent> = if is_sse {
@@ -520,14 +646,33 @@ pub fn handle_request(
                 ingress_protocol: ingress_proto.clone(),
                 upstream: target.upstream_name.clone(),
                 model: target.effective_model.clone(),
-                principal: principal.clone(),
+                principal: weir.auth.principal_for_ipc(principal),
                 inline_budget_ms: cfg.server.inline_budget_ms,
                 inline_steps: move w_inline,
                 tap_steps: move w_tap,
                 events: move ipc_events,
             }
             let pt0 = std.perf.now_ns()
-            let post_res: Option<weir.workerd.PostStreamDispatchResponse> = try weir.workerd.dispatch_post_stream(cfg.server.workerd_addr, post_req, target.upstream_name, m)
+            let post_res: Option<weir.workerd.PostStreamDispatchResponse> = try {
+                .Some(weir.workerd.dispatch_post_stream(cfg.server.workerd_addr, state.ipc_token, post_req, target.upstream_name, m)?)
+            } catch {
+                http.ClientError.Request { .. } => {
+                    std.sys.Stdio.eprintln("[weir] post dispatch client request error")
+                    .None
+                }
+                http.ClientError.Response { status, .. } => {
+                    std.sys.Stdio.eprintln("[weir] post dispatch client response error status=${status}")
+                    .None
+                }
+                weir.workerd.DispatchError { status, .. } => {
+                    std.sys.Stdio.eprintln("[weir] post dispatch IPC error status=${status}")
+                    .None
+                }
+                std.json.Bad { .. } => {
+                    std.sys.Stdio.eprintln("[weir] post dispatch json decode error")
+                    .None
+                }
+            }
             inline_overhead_ms += weir.telemetry.ns_to_ms(std.perf.now_ns() - pt0)
 
             match post_res {
@@ -556,19 +701,19 @@ pub fn handle_request(
                 .None => {
                     if any_fail_closed(chain.post_inline) {
                         if is_sse {
-                            let abort_sse = weir.ir.render_abort_sse(ingress_proto, "post_interceptor_unavailable", "Post-inference interceptor failed (fail_closed)")
+                            let abort_sse = weir.ir.render_abort_sse(ingress_proto, "post_interceptor_unavailable", "Post-inference interceptor failed")
                             return http.Response.text(200, abort_sse).with_content_type("text/event-stream")
                         }
-                        return json_error(503, "post_interceptor_unavailable", "Post-inference interceptor failed (fail_closed)")
+                        return json_error(503, "post_interceptor_unavailable", "Post-inference interceptor failed")
                     }
                 }
             }
         }
     }
 
-    // Record built-in OTel/Prometheus histograms for TTFT & billing attribution
-    m.record_inline_ttft(target.upstream_name, target.effective_model, inline_overhead_ms)
-    m.record_upstream(target.upstream_name, target.effective_model, up_auth.auth_source, upstream_ttft_ms, in_tok, out_tok)
+    // Record built-in OTel/Prometheus histograms with bounded model labels
+    m.record_inline_ttft(target.upstream_name, metric_model, inline_overhead_ms)
+    m.record_upstream(target.upstream_name, metric_model, up_auth.auth_source, upstream_ttft_ms, in_tok, out_tok)
 
     let overhead_hdr = format_ms(inline_overhead_ms)
     let ok_r = http.Response.text(up_status, final_body)
@@ -580,6 +725,87 @@ pub fn handle_request(
         return ok_r.with_header("x-weir-media-ipc-sanitized", "true")
     }
     ok_r
+}
+
+/// Validates that a model identifier is free of traversal, query, fragment, or control chars.
+/// When `allow_slash` is false (URL-interpolated protocols like Gemini/Vertex/Bedrock), `/` and `%` are also rejected.
+pub fn is_safe_model_segment(model: str, allow_slash: bool) -> bool {
+    if model.is_empty() || model.len() > 256 || model.contains("..") {
+        return false
+    }
+    let i: u64 = 0
+    while i < model.len() {
+        let b = model.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '_'
+            || b == '-'
+            || b == ':'
+            || b == '@'
+            || (allow_slash && b == '/')
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Removes a named query parameter (case-insensitive) from a raw query string (e.g. Gemini `?key=`).
+pub fn strip_query_param(query: str, param_name: str) -> str {
+    if query.is_empty() {
+        return ""
+    }
+    let target = std.text.ascii_lower_str(param_name)
+    let kept: Vec<str> = []
+    for part in query.split("&") {
+        if part.is_empty() {
+            continue
+        }
+        let eq_pos = part.find("=") catch {
+            NotFound {} => part.len()
+        }
+        let key = std.text.ascii_lower_str(part[0..eq_pos].clone())
+        if key != target {
+            kept.push(part.clone())
+        }
+    }
+    std.text.join(kept, "&")
+}
+
+priv fn is_allowed_upstream_url(url: str, allow_insecure_http: bool) -> bool {
+    let lower = std.text.ascii_lower_str(url)
+    let scheme_ok = if lower.starts_with("https://") {
+        true
+    } else if lower.starts_with("http://") {
+        allow_insecure_http
+    } else {
+        false
+    }
+    if !scheme_ok {
+        return false
+    }
+    !lower.contains("169.254.") && !lower.contains("[fe80:") && !lower.contains("metadata.google.internal") && !lower.contains("fd00:ec2::254")
+}
+
+priv fn any_reads_admission(steps: Vec<weir.workerd.WireInterceptor>) -> bool {
+    for s in steps {
+        if s.manifest.capabilities.auth.read_admission_token {
+            return true
+        }
+    }
+    false
+}
+
+priv fn any_reads_upstream_auth(steps: Vec<weir.workerd.WireInterceptor>) -> bool {
+    for s in steps {
+        if s.manifest.capabilities.auth.read_upstream_authorization {
+            return true
+        }
+    }
+    false
 }
 
 priv fn is_binary_media_ct(ct: str) -> bool {
@@ -625,7 +851,7 @@ priv fn protocols_compatible(ingress_proto: str, upstream_proto: str) -> bool {
     false
 }
 
-priv fn build_upstream_path(
+pub fn build_upstream_path(
     path: str,
     query: str,
     upstream_name: str,

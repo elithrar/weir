@@ -32,14 +32,14 @@
       "base_url": "https://api.openai.com",
       "protocol": "openai_responses",
       "auth_mode": "exchange",
-      "stamp_upstream_user_hash": true // Stamps sha256(key) as upstream `user` for audit correlation
+      "stamp_upstream_user_hash": true // Stamps host-salted keyed HMAC as upstream `user` for audit correlation
     }
   },
   "rules": [
     {
       "id": "audit-and-token-exchange",
       "priority": 10,
-      "match_on": { "routes": ["/v1/responses", "/v1/messages"] },
+      "match_on": { "all": true },
       "auth": [
         {
           "interceptor": "audit-token-exchange",
@@ -49,5 +49,10 @@
         }
       ]
     }
-  ]
+  ],
+  "interceptor_grants": {
+    "audit-token-exchange": {
+      "crypto_keys": ["audit-hmac-v1"]
+    }
+  }
 }

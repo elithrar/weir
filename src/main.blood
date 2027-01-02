@@ -90,12 +90,17 @@ priv fn print_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("Usage:")
     std.sys.Stdio.eprintln("  weir check --config <path/to/weir.jsonc>")
     std.sys.Stdio.eprintln("  weir emit-capnp --config <path/to/weir.jsonc>")
-    std.sys.Stdio.eprintln("  weir serve --config <path/to/weir.jsonc> [--workerd-external]")
+    std.sys.Stdio.eprintln("  weir serve --config <path/to/weir.jsonc> [--workerd-external] [--debug-workerd]")
 }
 
-priv fn parse_config_arg(args: Vec<str>) -> (str, bool) fails { weir.config.ConfigError } {
-    let cfg_path: str = "weir.jsonc"
-    let external: bool = false
+priv struct CliArgs {
+    cfg_path: str = "weir.jsonc"
+    external: bool = false
+    debug_workerd: bool = false
+}
+
+priv fn parse_cli_args(args: Vec<str>) -> CliArgs fails { weir.config.ConfigError } {
+    let parsed = CliArgs {}
     let i: u64 = 1
     while i < args.len() {
         let a = args[i]
@@ -103,16 +108,19 @@ priv fn parse_config_arg(args: Vec<str>) -> (str, bool) fails { weir.config.Conf
             if i + 1 >= args.len() {
                 fail weir.config.ConfigError { message: "missing value for --config" }
             }
-            cfg_path = args[i + 1].clone()
+            parsed.cfg_path = args[i + 1].clone()
             i += 2
         } else if a == "--workerd-external" {
-            external = true
+            parsed.external = true
+            i += 1
+        } else if a == "--debug-workerd" {
+            parsed.debug_workerd = true
             i += 1
         } else {
             i += 1
         }
     }
-    (move cfg_path, external)
+    parsed
 }
 
 priv fn resolve_dispatcher_path(config_path: str, dispatcher_path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -133,6 +141,32 @@ priv fn resolve_dispatcher_path(config_path: str, dispatcher_path: str) -> str n
     std.path.normalize(dispatcher_path)
 }
 
+/// Constructs a minimal, secret-free environment for the supervised `workerd` child process
+/// carrying only safe runtime variables plus `WEIR_IPC_TOKEN` (never host API keys or JWT secrets).
+priv fn build_workerd_env(ipc_token: str) -> Vec<str> needs { std.sys.Env } {
+    let safe_vars: Vec<str> = [
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "TZ",
+    ]
+    let env_list: Vec<str> = []
+    for k in safe_vars {
+        if std.sys.Env.var(k) is .Some(v) {
+            if !v.is_empty() {
+                env_list.push("${k}=${v}")
+            }
+        }
+    }
+    env_list.push("WEIR_IPC_TOKEN=${ipc_token}")
+    env_list
+}
+
 priv fn run_cli() needs { std.sys.Host, http.Client, crypto.Crypto } fails { weir.config.ConfigError, std.sys.IoError, std.Malformed, std.json.Bad, metrics.Error, http.RouteConflict } {
     let args = std.os.args()
     if args.len() == 0 {
@@ -145,7 +179,8 @@ priv fn run_cli() needs { std.sys.Host, http.Client, crypto.Crypto } fails { wei
         return
     }
 
-    let (cfg_path, external_flag) = parse_config_arg(args)?
+    let cli = parse_cli_args(args)?
+    let cfg_path = cli.cfg_path
 
     if cmd == "check" {
         let state = weir.proxy.load_state(cfg_path)?
@@ -168,12 +203,45 @@ priv fn run_cli() needs { std.sys.Host, http.Client, crypto.Crypto } fails { wei
     if cmd == "serve" {
         let state = weir.proxy.load_state(cfg_path)?
         let (listen_host, listen_port) = weir.config.parse_host_port(state.config.server.listen)?
-        let run_external = external_flag || state.config.workerd.external
+        let run_external = cli.external || state.config.workerd.external
         let has_interceptors = state.interceptors.len() > 0
+
+        // Provision keyed audit salt for `upstream_user_hash` (persisted via WEIR_AUDIT_SALT or ephemeral CSPRNG)
+        let env_salt = std.sys.Env.var("WEIR_AUDIT_SALT") ?? ""
+        let audit_salt = if env_salt.len() >= 16 {
+            move env_salt
+        } else {
+            weir.workerd.generate_random_token()?
+        }
+
+        // Provision >= 32-char IPC bearer token for authenticating Blood <-> workerd calls
+        let env_ipc = std.sys.Env.var("WEIR_IPC_TOKEN") ?? ""
+        if env_ipc.contains("\r") || env_ipc.contains("\n") || env_ipc.contains("\0") {
+            fail weir.config.ConfigError {
+                message: "WEIR_IPC_TOKEN must not contain newline or NUL control characters",
+            }
+        }
+        let ipc_token = if run_external {
+            if has_interceptors && env_ipc.len() < 32 {
+                fail weir.config.ConfigError {
+                    message: "external workerd mode requires WEIR_IPC_TOKEN (>= 32 chars) to authenticate IPC",
+                }
+            }
+            move env_ipc
+        } else if env_ipc.len() >= 32 {
+            move env_ipc
+        } else {
+            weir.workerd.generate_random_token()?
+        }
+
+        state.audit_salt = move audit_salt
+        state.ipc_token = ipc_token.clone()
+        state.listen_host = listen_host.clone()
 
         let pid = std.sys.Process.pid()
         let staged_disp = ".weir.${pid}.dispatcher.js.tmp"
         let capnp_path = ".weir.${pid}.workerd.capnp.tmp"
+        let staged_files: bool = false
 
         let child_opt: Option<std.sys.IoChild> = if !run_external && has_interceptors {
             let disp = resolve_dispatcher_path(cfg_path, state.config.workerd.dispatcher_path)?
@@ -182,12 +250,16 @@ priv fn run_cli() needs { std.sys.Host, http.Client, crypto.Crypto } fails { wei
 
             let capnp = weir.workerd.generate_capnp(state.config, staged_disp)
             std.sys.Fs.write(capnp_path, std.bytes.of_str(capnp))?
+            staged_files = true
 
             let wcmd = std.sys.command(state.config.workerd.binary)
             wcmd.args.push("serve")
             wcmd.args.push("--experimental")
-            wcmd.args.push("--verbose")
-            wcmd.args.push(capnp_path)
+            if cli.debug_workerd {
+                wcmd.args.push("--verbose")
+            }
+            wcmd.args.push(capnp_path.clone())
+            wcmd.env = .Some(build_workerd_env(ipc_token))
             let spawn_opts = std.sys.SpawnOptions {
                 stdin: std.sys.StdinMode.Null,
                 stdout: std.sys.Stream.Inherit,
@@ -202,7 +274,7 @@ priv fn run_cli() needs { std.sys.Host, http.Client, crypto.Crypto } fails { wei
         } else {
             .None
         }
-        defer abort_child_opt(move child_opt)
+        defer cleanup_workerd(move child_opt, staged_files, staged_disp, capnp_path)
 
         let m = weir.telemetry.WeirMetrics.new()?
         defer m.close()
@@ -253,9 +325,18 @@ priv fn run_cli() needs { std.sys.Host, http.Client, crypto.Crypto } fails { wei
     fail weir.config.ConfigError { message: "unknown command '${cmd}' (expected check | emit-capnp | serve)" }
 }
 
-priv fn abort_child_opt(move opt: Option<std.sys.IoChild>) needs { std.sys.Process } {
+priv fn cleanup_workerd(
+    move opt: Option<std.sys.IoChild>,
+    staged_files: bool,
+    staged_disp: str,
+    capnp_path: str,
+) needs { std.sys.Process, std.sys.Fs } {
     match move opt {
         .Some(child) => child.abort()
         .None => ()
+    }
+    if staged_files {
+        let _ = (try std.sys.Fs.remove(staged_disp)).ok()
+        let _ = (try std.sys.Fs.remove(capnp_path)).ok()
     }
 }

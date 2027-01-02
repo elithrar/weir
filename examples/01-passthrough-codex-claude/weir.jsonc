@@ -14,8 +14,8 @@
   "auth": {
     "default_groups": ["local-dev"],
     "key_fingerprints": {
-      // sha256(your_api_key)[0..12] -> principal + groups
-      "a1b2c3d4e5f6": { "user": "local-engineer", "groups": ["engineering"] }
+      // Full 64-hex-char SHA-256(key) or HMAC-SHA256(WEIR_FINGERPRINT_KEY, key) -> principal + groups
+      "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2": { "user": "local-engineer", "groups": ["engineering"] }
     }
   },
 

@@ -8,6 +8,10 @@
       "otel": true,
       "max_custom_metrics": 4
     },
+    "auth": {
+      "read_admission_token": true,
+      "read_upstream_authorization": false
+    },
     "mutate": true,
     "http": { "enabled": false },
     "crypto": {

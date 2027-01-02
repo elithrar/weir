@@ -55,7 +55,10 @@ const weirConfigExample = `{
         { "interceptor": "clef-olap-tap", "mode": "tap", "timeout_ms": 1500, "failure": "fail_open" }
       ]
     }
-  ]
+  ],
+  "interceptor_grants": {
+    "clef-olap-tap": { "secrets": ["secret:cf_workers_ai_token"] }
+  }
 }`;
 
 const manifestExample = `// interceptors/pii-redactor/manifest.jsonc (network-blind inline hook)

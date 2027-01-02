@@ -108,11 +108,36 @@ pub fn resolve_upstream(
 
 pub struct MatchedChain {
     pub rule_ids: Vec<str> = []
-    pub auth_steps: Vec<weir.config.InterceptorStep> = []
+    pub auth_inline: Vec<weir.config.InterceptorStep> = []
+    pub auth_tap: Vec<weir.config.InterceptorStep> = []
     pub pre_inline: Vec<weir.config.InterceptorStep> = []
     pub pre_tap: Vec<weir.config.InterceptorStep> = []
     pub post_inline: Vec<weir.config.InterceptorStep> = []
     pub post_tap: Vec<weir.config.InterceptorStep> = []
+}
+
+/// Strips a leading `/<upstream>` prefix so provider-prefixed routes (e.g. `/openai/v1/responses`)
+/// cannot bypass narrow `match_on.routes` rules like `["/v1/responses"]`.
+pub fn normalize_route_for_match(route: str, upstream: str) -> str {
+    if !upstream.is_empty() && route.starts_with("/${upstream}/") {
+        return route[upstream.len() + 1..route.len()].clone()
+    }
+    route.clone()
+}
+
+/// Maps an untrusted caller-supplied model name (before prefix stripping) to a bounded
+/// Prometheus label using configured `model_routes` patterns (or `"other"` / `"unknown"`),
+/// preventing high-cardinality label DoS.
+pub fn normalize_metric_model(cfg: weir.config.WeirConfig, raw_model: str) -> str {
+    if raw_model.is_empty() {
+        return "unknown"
+    }
+    for mr in cfg.model_routes {
+        if glob_match(mr.pattern, raw_model) {
+            return mr.pattern.clone()
+        }
+    }
+    "other"
 }
 
 /// Evaluates all rules in priority order against `(route, upstream, model, groups)`.
@@ -140,7 +165,11 @@ pub fn match_rules(
         if rule_matches(rule.match_on, route, upstream, model, groups) {
             chain.rule_ids.push(rule.id.clone())
             for step in rule.auth {
-                chain.auth_steps.push(step.clone())
+                if step.mode == "tap" {
+                    chain.auth_tap.push(step.clone())
+                } else {
+                    chain.auth_inline.push(step.clone())
+                }
             }
             for step in rule.pre {
                 if step.mode == "tap" {
@@ -171,8 +200,11 @@ priv fn rule_matches(
     if m.all {
         return true
     }
-    if m.routes.len() > 0 && !any_glob_matches(m.routes, route) {
-        return false
+    if m.routes.len() > 0 {
+        let norm_route = normalize_route_for_match(route, upstream)
+        if !any_glob_matches(m.routes, route) && !any_glob_matches(m.routes, norm_route) {
+            return false
+        }
     }
     if m.upstreams.len() > 0 && !any_glob_matches(m.upstreams, upstream) {
         return false

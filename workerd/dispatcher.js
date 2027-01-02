@@ -1,20 +1,180 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 
+const textEncoder = new TextEncoder();
+
+// Sensitive key-name & token-pattern redaction for logs, telemetry, and error messages.
+const SAFE_LOG_KEYS = new Set([
+  "input_tokens",
+  "output_tokens",
+  "total_tokens",
+  "prompt_tokens",
+  "completion_tokens",
+  "key_fingerprint",
+  "auth_source",
+  "audit_id",
+  "token_count",
+]);
+
+const SENSITIVE_KEY_RE =
+  /(^|[_-])(authorization|proxy-authorization|cookie|set-cookie|secret|token|password|passwd|api[_-]?key|private[_-]?key|credential|host_secrets|host_keys|ipc_token|upstream_auth_value)($|[_-])/i;
+
+function redactString(input) {
+  let s = String(input ?? "");
+  s = s.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]");
+  s = s.replace(/\beyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_JWT]");
+  s = s.replace(/\b(?:sk|pk|gk|weir)_[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_KEY]");
+  s = s.replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_KEY]");
+  s = s.replace(/\bAIza[A-Za-z0-9_-]{16,}\b/g, "[REDACTED_KEY]");
+  s = s.replace(/\bWEIR_(?:KEY|SECRET)_[A-Z0-9_]+\b/g, "[REDACTED_ENV]");
+  return s;
+}
+
+function redactValue(val, depth = 0) {
+  if (val === null || val === undefined) return val;
+  if (typeof val === "string") return redactString(val);
+  if (typeof val !== "object") return val;
+  if (depth > 6) return "[TRUNCATED]";
+  if (Array.isArray(val)) {
+    return val.map((item) => redactValue(item, depth + 1));
+  }
+  const out = {};
+  for (const [k, v] of Object.entries(val)) {
+    const lk = k.toLowerCase();
+    if (!SAFE_LOG_KEYS.has(lk) && SENSITIVE_KEY_RE.test(lk)) {
+      out[k] = "[REDACTED]";
+    } else {
+      out[k] = redactValue(v, depth + 1);
+    }
+  }
+  return out;
+}
+
+// Per-invocation budget tracking so WorkerLoader isolate reuse does not leak counters across requests.
+const invocationBudgets = new Map();
+
+function beginInvocationBudget(budgetKey, maxEgress, maxMetrics) {
+  const entry = invocationBudgets.get(budgetKey) || {
+    active: 0,
+    egressRemaining: 0,
+    metricsRemaining: 0,
+  };
+  entry.active += 1;
+  entry.egressRemaining += maxEgress;
+  entry.metricsRemaining += maxMetrics;
+  invocationBudgets.set(budgetKey, entry);
+}
+
+function endInvocationBudget(budgetKey, maxEgress, maxMetrics) {
+  const entry = invocationBudgets.get(budgetKey);
+  if (!entry) return;
+  entry.active -= 1;
+  if (entry.active <= 0) {
+    invocationBudgets.delete(budgetKey);
+  } else {
+    entry.egressRemaining = Math.min(entry.egressRemaining, entry.active * maxEgress);
+    entry.metricsRemaining = Math.min(entry.metricsRemaining, entry.active * maxMetrics);
+  }
+}
+
+function consumeEgressBudget(budgetKey) {
+  const entry = invocationBudgets.get(budgetKey);
+  if (!entry) return false;
+  if (entry.egressRemaining <= 0) return false;
+  entry.egressRemaining -= 1;
+  return true;
+}
+
+function consumeMetricBudget(budgetKey) {
+  const entry = invocationBudgets.get(budgetKey);
+  if (!entry) return false;
+  if (entry.metricsRemaining <= 0) return false;
+  entry.metricsRemaining -= 1;
+  return true;
+}
+
+function parseHostPattern(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (!s) return null;
+  if (s.startsWith("[")) {
+    const closeIdx = s.indexOf("]");
+    if (closeIdx === -1) return null;
+    const host = s.slice(0, closeIdx + 1);
+    const rest = s.slice(closeIdx + 1);
+    if (rest.startsWith(":") && rest.length > 1) {
+      return { host, port: rest.slice(1) };
+    }
+    return { host, port: null };
+  }
+  const colonIdx = s.indexOf(":");
+  if (colonIdx !== -1 && s.indexOf(":", colonIdx + 1) === -1) {
+    return { host: s.slice(0, colonIdx), port: s.slice(colonIdx + 1) || null };
+  }
+  return { host: s, port: null };
+}
+
+function hostMatchesPattern(patternStr, hostname, effectivePort, defaultPort) {
+  const parsed = parseHostPattern(patternStr);
+  if (!parsed) return false;
+  if (parsed.host !== hostname) return false;
+  if (parsed.port !== null) {
+    return effectivePort === parsed.port;
+  }
+  // Bare hostnames match ONLY the scheme's default port (443 for https, 80 for http).
+  return effectivePort === defaultPort;
+}
+
+function findCredentialRef(credsMap, hostname, effectivePort, defaultPort) {
+  if (!credsMap || typeof credsMap !== "object") return null;
+  for (const [pattern, ref] of Object.entries(credsMap)) {
+    if (hostMatchesPattern(pattern, hostname, effectivePort, defaultPort)) {
+      return ref;
+    }
+  }
+  return null;
+}
+
+async function timingSafeStringEqual(a, b) {
+  const ba = textEncoder.encode(String(a ?? ""));
+  const bb = textEncoder.encode(String(b ?? ""));
+  const ha = await crypto.subtle.digest("SHA-256", ba);
+  const hb = await crypto.subtle.digest("SHA-256", bb);
+  const eqHash = crypto.subtle.timingSafeEqual(new Uint8Array(ha), new Uint8Array(hb));
+  return eqHash && ba.byteLength === bb.byteLength;
+}
+
+function extractBearer(headerVal) {
+  const trimmed = String(headerVal || "").trim();
+  if (trimmed.length < 7) return "";
+  if (trimmed.slice(0, 7).toLowerCase() !== "bearer ") return "";
+  return trimmed.slice(7).trim();
+}
+
+function hexToBytes(hex) {
+  if (typeof hex !== "string" || hex.length === 0 || hex.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(hex)) {
+    return null;
+  }
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i += 1) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
 /**
  * Capability-enforced outbound HTTP proxy attached via `globalOutbound` to Dynamic Workers
  * whose JSONC manifest grants `capabilities.http.enabled = true`.
  */
 export class EgressProxy extends WorkerEntrypoint {
-  #requestCount = 0;
-
   async fetch(request) {
-    const { interceptorId, policy, mode, secrets } = this.ctx.props;
+    const { interceptorId, policy, mode, secrets, budgetKey } = this.ctx.props;
     const url = new URL(request.url);
     const method = request.method.toUpperCase();
     const hostname = url.hostname.toLowerCase();
+    const defaultPort = url.protocol === "https:" ? "443" : url.protocol === "http:" ? "80" : "";
+    const effectivePort = url.port || defaultPort;
     const hostPort = url.port ? `${hostname}:${url.port}` : hostname;
 
-    if (url.protocol !== "http:" && url.protocol !== "https:") {
+    if (url.protocol !== "https:" && url.protocol !== "http:") {
       console.warn(JSON.stringify({
         event: "weir.egress.denied",
         interceptor: interceptorId,
@@ -23,7 +183,21 @@ export class EgressProxy extends WorkerEntrypoint {
         reason: "protocol_not_allowed",
       }));
       return new Response(
-        JSON.stringify({ error: "egress_denied", reason: `protocol ${url.protocol} is not allowed` }),
+        JSON.stringify({ error: "egress_denied", reason: "protocol is not allowed" }),
+        { status: 403, headers: { "content-type": "application/json" } },
+      );
+    }
+
+    if (url.protocol === "http:" && !policy.allow_http) {
+      console.warn(JSON.stringify({
+        event: "weir.egress.denied",
+        interceptor: interceptorId,
+        host: hostPort,
+        method,
+        reason: "https_required",
+      }));
+      return new Response(
+        JSON.stringify({ error: "egress_denied", reason: "plaintext http requires capabilities.http.allow_http=true" }),
         { status: 403, headers: { "content-type": "application/json" } },
       );
     }
@@ -57,8 +231,10 @@ export class EgressProxy extends WorkerEntrypoint {
       );
     }
 
-    const allowedHosts = (policy.allowed_hosts || []).map((h) => String(h).toLowerCase());
-    const hostOk = allowedHosts.includes(hostPort) || allowedHosts.includes(hostname);
+    const allowedHosts = policy.allowed_hosts || [];
+    const hostOk = allowedHosts.some((entry) =>
+      hostMatchesPattern(entry, hostname, effectivePort, defaultPort),
+    );
     if (!hostOk) {
       console.warn(JSON.stringify({
         event: "weir.egress.denied",
@@ -73,9 +249,8 @@ export class EgressProxy extends WorkerEntrypoint {
       );
     }
 
-    const maxReqs = policy.max_requests || 2;
-    this.#requestCount += 1;
-    if (this.#requestCount > maxReqs) {
+    const maxReqs = policy.max_requests ?? 2;
+    if (!consumeEgressBudget(budgetKey)) {
       return new Response(
         JSON.stringify({ error: "egress_denied", reason: `max_requests (${maxReqs}) exceeded` }),
         { status: 429, headers: { "content-type": "application/json" } },
@@ -83,10 +258,29 @@ export class EgressProxy extends WorkerEntrypoint {
     }
 
     const headers = new Headers(request.headers);
-    const credsMap = policy.credentials || {};
-    const credRef = credsMap[hostPort] || credsMap[hostname] || credsMap[url.hostname];
-    if (credRef && secrets && secrets[credRef]) {
-      headers.set("authorization", `Bearer ${secrets[credRef]}`);
+    // Strip isolate-supplied ambient session/proxy auth headers unconditionally.
+    headers.delete("cookie");
+    headers.delete("proxy-authorization");
+
+    const credRef = findCredentialRef(policy.credentials, hostname, effectivePort, defaultPort);
+    if (credRef) {
+      if (url.protocol !== "https:") {
+        console.warn(JSON.stringify({
+          event: "weir.egress.denied",
+          interceptor: interceptorId,
+          host: hostPort,
+          method,
+          reason: "credentials_require_https",
+        }));
+        return new Response(
+          JSON.stringify({ error: "egress_denied", reason: "host credentials cannot be injected over plaintext http" }),
+          { status: 403, headers: { "content-type": "application/json" } },
+        );
+      }
+      headers.delete("authorization");
+      if (secrets && secrets[credRef]) {
+        headers.set("authorization", `Bearer ${secrets[credRef]}`);
+      }
     }
 
     const timeoutMs = policy.timeout_ms || 1000;
@@ -125,10 +319,10 @@ export class EgressProxy extends WorkerEntrypoint {
         interceptor: interceptorId,
         host: hostPort,
         method,
-        error: String(err),
+        error: redactString(String(err)),
         duration_ms: Number((performance.now() - t0).toFixed(3)),
       }));
-      return new Response(JSON.stringify({ error: "egress_failed", detail: String(err) }), {
+      return new Response(JSON.stringify({ error: "egress_failed" }), {
         status: 502,
         headers: { "content-type": "application/json" },
       });
@@ -141,8 +335,6 @@ export class EgressProxy extends WorkerEntrypoint {
  * can still emit structured logs and bounded custom OTel attributes/metrics.
  */
 export class TelemetryBinding extends WorkerEntrypoint {
-  #metricCount = 0;
-
   async log(level, message, fields = {}) {
     const { interceptorId, version, policy } = this.ctx.props;
     if (policy && policy.logs === false) return;
@@ -151,22 +343,20 @@ export class TelemetryBinding extends WorkerEntrypoint {
       level: String(level || "info"),
       interceptor: interceptorId,
       version,
-      message: String(message),
-      fields,
+      message: redactString(message),
+      fields: redactValue(fields),
     }));
   }
 
   async metric(name, value, labels = {}) {
-    const { interceptorId, version, policy } = this.ctx.props;
+    const { interceptorId, version, policy, budgetKey } = this.ctx.props;
     if (!policy || !policy.otel) return;
-    const cap = policy.max_custom_metrics ?? 4;
-    if (this.#metricCount >= cap) return;
-    this.#metricCount += 1;
+    if (!consumeMetricBudget(budgetKey)) return;
     console.log(JSON.stringify({
       event: "weir.interceptor.custom_metric",
       name: `weir.interceptor.custom.${String(name)}`,
       value: Number(value),
-      labels,
+      labels: redactValue(labels),
       interceptor: interceptorId,
       version,
     }));
@@ -175,46 +365,82 @@ export class TelemetryBinding extends WorkerEntrypoint {
   async setAttr(key, value) {
     const { interceptorId, version, policy } = this.ctx.props;
     if (!policy || !policy.otel) return;
+    const safeKey = String(key);
+    const lk = safeKey.toLowerCase();
+    const safeVal = !SAFE_LOG_KEYS.has(lk) && SENSITIVE_KEY_RE.test(lk)
+      ? "[REDACTED]"
+      : redactValue(value);
     console.log(JSON.stringify({
       event: "weir.interceptor.span_attr",
       interceptor: interceptorId,
       version,
-      key: String(key),
-      value,
+      key: safeKey,
+      value: safeVal,
     }));
   }
 }
 
 /**
  * Host-managed keyed crypto binding (`env.CRYPTO`) so secret key material never enters
- * a Dynamic Worker isolate.
+ * a Dynamic Worker isolate. Uses domain separation between `hmacSha256` and `tokenize`,
+ * caches imported CryptoKey handles, enforces >= 32-byte key material, and provides
+ * constant-time `verifyHmac`.
  */
 export class CryptoBinding extends WorkerEntrypoint {
-  async hmacSha256(keyRef, input) {
-    const { interceptorId, policy, hostKeys } = this.ctx.props;
+  #keyCache = new Map();
+
+  async #getCryptoKey(keyRef) {
+    const { policy, hostKeys } = this.ctx.props;
     const allowedKeys = policy?.keys || [];
     if (!allowedKeys.includes(keyRef)) {
-      throw new Error(`crypto capability denied: key '${keyRef}' not declared for ${interceptorId}`);
+      throw new Error("crypto capability denied");
     }
+    const cached = this.#keyCache.get(keyRef);
+    if (cached) return cached;
+
     const secretMaterial = hostKeys?.[keyRef];
     if (!secretMaterial) {
-      throw new Error(`crypto key '${keyRef}' is not provisioned on host (set WEIR_KEY_${keyRef.toUpperCase().replace(/[^A-Z0-9]/g, "_")})`);
+      throw new Error("crypto key is not provisioned on host");
     }
-    const rawKey = new TextEncoder().encode(secretMaterial);
+    const rawKey = textEncoder.encode(secretMaterial);
+    if (rawKey.byteLength < 32) {
+      throw new Error("crypto key does not meet minimum length");
+    }
     const cryptoKey = await crypto.subtle.importKey(
       "raw",
       rawKey,
       { name: "HMAC", hash: "SHA-256" },
       false,
-      ["sign"],
+      ["sign", "verify"],
     );
-    const sig = await crypto.subtle.sign("HMAC", cryptoKey, new TextEncoder().encode(String(input)));
+    this.#keyCache.set(keyRef, cryptoKey);
+    return cryptoKey;
+  }
+
+  async #signDomain(keyRef, domainPrefix, input) {
+    const cryptoKey = await this.#getCryptoKey(keyRef);
+    const payload = textEncoder.encode(`${domainPrefix}${String(input)}`);
+    const sig = await crypto.subtle.sign("HMAC", cryptoKey, payload);
     return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
   }
 
+  async hmacSha256(keyRef, input) {
+    return await this.#signDomain(keyRef, "weir:hmac:v1:", input);
+  }
+
+  async verifyHmac(keyRef, input, expectedHex) {
+    const cryptoKey = await this.#getCryptoKey(keyRef);
+    const sigBytes = hexToBytes(expectedHex);
+    if (!sigBytes || sigBytes.byteLength !== 32) {
+      return false;
+    }
+    const payload = textEncoder.encode(`weir:hmac:v1:${String(input)}`);
+    return await crypto.subtle.verify("HMAC", cryptoKey, sigBytes, payload);
+  }
+
   async tokenize(keyRef, value) {
-    const mac = await this.hmacSha256(keyRef, value);
-    return `tok_${mac.slice(0, 16)}`;
+    const mac = await this.#signDomain(keyRef, "weir:tok:v1:", value);
+    return `tok_${mac.slice(0, 32)}`;
   }
 }
 
@@ -231,7 +457,7 @@ export class InterceptorTail extends WorkerEntrypoint {
           interceptor: interceptorId,
           version,
           name: exc.name,
-          message: exc.message,
+          message: redactString(exc.message),
         }));
       }
     }
@@ -239,28 +465,37 @@ export class InterceptorTail extends WorkerEntrypoint {
 }
 
 /**
- * Generates the Dynamic Worker bootstrap module that:
- * 1. Masks `globalThis.crypto` unless `capabilities.crypto.webcrypto_keyless` is granted.
- * 2. Wraps user hooks into a uniform Workers RPC `WorkerEntrypoint`.
+ * Separate ESM lockdown module imported FIRST in `__bootstrap.js` so `globalThis.crypto`
+ * is masked BEFORE `./interceptor.js` top-level code evaluates (closing ESM import hoisting).
  */
-function buildBootstrapShim(manifest) {
+function buildLockdownModule(manifest) {
   const allowKeylessCrypto = Boolean(
     manifest?.capabilities?.crypto?.enabled && manifest?.capabilities?.crypto?.webcrypto_keyless,
   );
+  if (allowKeylessCrypto) {
+    return "export {};\n";
+  }
   return `
+try {
+  Object.defineProperty(globalThis, "crypto", {
+    value: undefined,
+    writable: false,
+    configurable: false,
+  });
+} catch (_) {}
+export {};
+`;
+}
+
+/**
+ * Generates the Dynamic Worker bootstrap module that imports `__lockdown.js` first
+ * and wraps user hooks into a uniform Workers RPC `WorkerEntrypoint`.
+ */
+function buildBootstrapShim() {
+  return `
+import "./__lockdown.js";
 import { WorkerEntrypoint } from "cloudflare:workers";
 import userMod from "./interceptor.js";
-
-const ALLOW_KEYLESS_CRYPTO = ${allowKeylessCrypto ? "true" : "false"};
-if (!ALLOW_KEYLESS_CRYPTO) {
-  try {
-    Object.defineProperty(globalThis, "crypto", {
-      value: undefined,
-      writable: false,
-      configurable: false,
-    });
-  } catch (_) {}
-}
 
 function makeCtx(meta, env) {
   return {
@@ -312,8 +547,12 @@ export default {
 `;
 }
 
+function stepCacheKey(step) {
+  return `${step.name}:${step.code_sha256}:${step.manifest_sha256}:${step.mode}:${step.secrets_sha256 || ""}`;
+}
+
 function loadDynamicWorker(env, ctx, step) {
-  const cacheKey = `${step.name}:${step.code_sha256}:${step.manifest_sha256}:${step.mode}:${step.secrets_sha256 || ""}`;
+  const cacheKey = stepCacheKey(step);
   return env.LOADER.get(cacheKey, async () => {
     const caps = step.manifest?.capabilities || {};
     const httpCap = caps.http || { enabled: false };
@@ -324,6 +563,7 @@ function loadDynamicWorker(env, ctx, step) {
             policy: httpCap,
             mode: step.mode,
             secrets: step.host_secrets || {},
+            budgetKey: cacheKey,
           },
         })
       : null;
@@ -334,6 +574,7 @@ function loadDynamicWorker(env, ctx, step) {
           interceptorId: step.name,
           version: (step.code_sha256 || "").slice(0, 12),
           policy: caps.telemetry || { logs: true, otel: false },
+          budgetKey: cacheKey,
         },
       }),
     };
@@ -352,7 +593,8 @@ function loadDynamicWorker(env, ctx, step) {
       compatibilityDate: "2026-12-29",
       mainModule: "__bootstrap.js",
       modules: {
-        "__bootstrap.js": buildBootstrapShim(step.manifest),
+        "__lockdown.js": buildLockdownModule(step.manifest),
+        "__bootstrap.js": buildBootstrapShim(),
         "interceptor.js": step.code,
       },
       env: envBindings,
@@ -367,6 +609,18 @@ function loadDynamicWorker(env, ctx, step) {
       ],
     };
   });
+}
+
+async function runWithStepBudget(step, fn) {
+  const key = stepCacheKey(step);
+  const maxEgress = step.manifest?.capabilities?.http?.max_requests ?? 2;
+  const maxMetrics = step.manifest?.capabilities?.telemetry?.max_custom_metrics ?? 4;
+  beginInvocationBudget(key, maxEgress, maxMetrics);
+  try {
+    return await fn();
+  } finally {
+    endInvocationBudget(key, maxEgress, maxMetrics);
+  }
 }
 
 async function withTimeout(promise, timeoutMs) {
@@ -392,7 +646,22 @@ export default {
       return new Response("Method Not Allowed", { status: 405 });
     }
 
-    const body = await request.json();
+    // Fail closed on IPC authentication: require constant-time Bearer token matching env.IPC_TOKEN.
+    const expectedToken = typeof env?.IPC_TOKEN === "string" ? env.IPC_TOKEN : "";
+    if (expectedToken.length < 32) {
+      return Response.json({ error: "ipc_not_configured" }, { status: 503 });
+    }
+    const providedToken = extractBearer(request.headers.get("authorization"));
+    if (!providedToken || !(await timingSafeStringEqual(providedToken, expectedToken))) {
+      return Response.json({ error: "unauthorized" }, { status: 401 });
+    }
+
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      return Response.json({ error: "invalid_json" }, { status: 400 });
+    }
 
     if (url.pathname === "/dispatch/auth") {
       return handleAuth(body, env, ctx);
@@ -408,6 +677,18 @@ export default {
   },
 };
 
+function buildAuthPayloadForStep(body, step) {
+  const authCap = step.manifest?.capabilities?.auth || {};
+  return {
+    route: body.route,
+    upstream: body.upstream,
+    key_fingerprint: body.key_fingerprint,
+    admission_token: authCap.read_admission_token ? (body.admission_token || "") : "",
+    authorization_header: authCap.read_upstream_authorization ? (body.authorization_header || "") : "",
+    baseline: body.baseline,
+  };
+}
+
 async function handleAuth(body, env, ctx) {
   const timings = [];
   let finalDecision = {
@@ -420,31 +701,65 @@ async function handleAuth(body, env, ctx) {
     upstream_auth_value: "",
   };
 
-  const safeAuthPayload = {
-    route: body.route,
-    upstream: body.upstream,
-    key_fingerprint: body.key_fingerprint,
-    authorization_header: body.authorization_header,
-    admission_token: body.admission_token,
-    baseline: body.baseline,
-  };
+  // Fire tap auth hooks asynchronously via ctx.waitUntil(); they can never reject or mutate principal.
+  const tapSteps = Array.isArray(body.tap_steps) ? body.tap_steps : [];
+  for (const tapStep of tapSteps) {
+    const tapPayload = structuredClone(buildAuthPayloadForStep(body, tapStep));
+    ctx.waitUntil((async () => {
+      try {
+        await runWithStepBudget(tapStep, async () => {
+          const stub = loadDynamicWorker(env, ctx, tapStep);
+          const ep = stub.getEntrypoint("WeirHookEntrypoint");
+          await withTimeout(ep.runAuth(tapPayload), tapStep.timeout_ms || 1500);
+        });
+      } catch (err) {
+        console.warn(JSON.stringify({
+          event: "weir.tap.error",
+          stage: "auth",
+          interceptor: tapStep.name,
+          error: redactString(String(err)),
+        }));
+      }
+    })());
+  }
 
-  for (const step of body.steps || []) {
+  const inlineSteps = Array.isArray(body.inline_steps)
+    ? body.inline_steps
+    : (Array.isArray(body.steps) ? body.steps : []);
+
+  for (const step of inlineSteps) {
     const t0 = performance.now();
     try {
-      const stub = loadDynamicWorker(env, ctx, step);
-      const ep = stub.getEntrypoint("WeirHookEntrypoint");
-      const res = await withTimeout(ep.runAuth(safeAuthPayload), step.timeout_ms || 40);
+      const payloadForStep = buildAuthPayloadForStep(body, step);
+      const res = await runWithStepBudget(step, async () => {
+        const stub = loadDynamicWorker(env, ctx, step);
+        const ep = stub.getEntrypoint("WeirHookEntrypoint");
+        return await withTimeout(ep.runAuth(payloadForStep), step.timeout_ms || 40);
+      });
       const elapsed = Number((performance.now() - t0).toFixed(3));
+      const canMutate = Boolean(step.manifest?.capabilities?.mutate);
       const dec = res?.decision || "abstain";
-      timings.push({ id: step.name, mode: step.mode, duration_ms: elapsed, outcome: dec, max_batch_ms: 0, error: "" });
+
+      if ((dec === "reject" || dec === "allow") && !canMutate) {
+        timings.push({
+          id: step.name,
+          mode: "inline",
+          duration_ms: elapsed,
+          outcome: "abstain",
+          max_batch_ms: 0,
+          error: "mutate capability denied",
+        });
+        continue;
+      }
+
+      timings.push({ id: step.name, mode: "inline", duration_ms: elapsed, outcome: dec, max_batch_ms: 0, error: "" });
 
       if (dec === "reject") {
         finalDecision = {
           ...finalDecision,
           decision: "reject",
           status: res.status || 403,
-          reason: res.reason || "Rejected by auth interceptor",
+          reason: redactString(res.reason || "Rejected by auth interceptor"),
         };
         break;
       }
@@ -462,13 +777,21 @@ async function handleAuth(body, env, ctx) {
     } catch (err) {
       const elapsed = Number((performance.now() - t0).toFixed(3));
       const outcome = step.failure === "fail_closed" ? "fail_closed" : "fail_open";
-      timings.push({ id: step.name, mode: step.mode, duration_ms: elapsed, outcome, max_batch_ms: 0, error: String(err) });
+      const safeErr = redactString(String(err));
+      console.error(JSON.stringify({
+        event: "weir.interceptor.error",
+        stage: "auth",
+        interceptor: step.name,
+        outcome,
+        error: safeErr,
+      }));
+      timings.push({ id: step.name, mode: "inline", duration_ms: elapsed, outcome, max_batch_ms: 0, error: safeErr });
       if (step.failure === "fail_closed") {
         finalDecision = {
           ...finalDecision,
           decision: "reject",
           status: 503,
-          reason: `auth interceptor '${step.name}' failed: ${String(err)}`,
+          reason: "Auth interceptor failed",
         };
         break;
       }
@@ -491,11 +814,18 @@ async function handlePre(body, env, ctx) {
   for (const tapStep of body.tap_steps || []) {
     ctx.waitUntil((async () => {
       try {
-        const stub = loadDynamicWorker(env, ctx, tapStep);
-        const ep = stub.getEntrypoint("WeirHookEntrypoint");
-        await withTimeout(ep.runPre({ request: preTapSnapshot, principal: body.principal }), tapStep.timeout_ms || 1500);
+        await runWithStepBudget(tapStep, async () => {
+          const stub = loadDynamicWorker(env, ctx, tapStep);
+          const ep = stub.getEntrypoint("WeirHookEntrypoint");
+          await withTimeout(ep.runPre({ request: preTapSnapshot, principal: body.principal }), tapStep.timeout_ms || 1500);
+        });
       } catch (err) {
-        console.warn(JSON.stringify({ event: "weir.tap.error", stage: "pre", interceptor: tapStep.name, error: String(err) }));
+        console.warn(JSON.stringify({
+          event: "weir.tap.error",
+          stage: "pre",
+          interceptor: tapStep.name,
+          error: redactString(String(err)),
+        }));
       }
     })());
   }
@@ -509,7 +839,7 @@ async function handlePre(body, env, ctx) {
           action: "reject",
           status: 503,
           code: "inline_budget_exceeded",
-          message: `Inline interceptor budget (${budgetMs}ms) exceeded`,
+          message: "Inline interceptor budget exceeded",
           mutated_body: "",
           mutated_input_text: "",
           timings,
@@ -520,12 +850,14 @@ async function handlePre(body, env, ctx) {
 
     const t0 = performance.now();
     try {
-      const stub = loadDynamicWorker(env, ctx, step);
-      const ep = stub.getEntrypoint("WeirHookEntrypoint");
-      const res = await withTimeout(
-        ep.runPre({ request: currentReq, principal: body.principal }),
-        step.timeout_ms || 50,
-      );
+      const res = await runWithStepBudget(step, async () => {
+        const stub = loadDynamicWorker(env, ctx, step);
+        const ep = stub.getEntrypoint("WeirHookEntrypoint");
+        return await withTimeout(
+          ep.runPre({ request: currentReq, principal: body.principal }),
+          step.timeout_ms || 50,
+        );
+      });
       const elapsed = Number((performance.now() - t0).toFixed(3));
       elapsedInlineBudget += elapsed;
 
@@ -544,7 +876,7 @@ async function handlePre(body, env, ctx) {
           action: "reject",
           status: res.status || 403,
           code: res.code || "policy_rejected",
-          message: res.message || "Rejected by pre-inference interceptor",
+          message: redactString(res.message || "Rejected by pre-inference interceptor"),
           mutated_body: "",
           mutated_input_text: "",
           timings,
@@ -564,13 +896,21 @@ async function handlePre(body, env, ctx) {
       const elapsed = Number((performance.now() - t0).toFixed(3));
       elapsedInlineBudget += elapsed;
       const outcome = step.failure === "fail_closed" ? "fail_closed" : "fail_open";
-      timings.push({ id: step.name, mode: "inline", duration_ms: elapsed, outcome, max_batch_ms: 0, error: String(err) });
+      const safeErr = redactString(String(err));
+      console.error(JSON.stringify({
+        event: "weir.interceptor.error",
+        stage: "pre",
+        interceptor: step.name,
+        outcome,
+        error: safeErr,
+      }));
+      timings.push({ id: step.name, mode: "inline", duration_ms: elapsed, outcome, max_batch_ms: 0, error: safeErr });
       if (step.failure === "fail_closed") {
         return Response.json({
           action: "reject",
           status: 503,
           code: "pre_interceptor_error",
-          message: `Pre-inference interceptor '${step.name}' failed: ${String(err)}`,
+          message: "Pre-inference interceptor failed",
           mutated_body: "",
           mutated_input_text: "",
           timings,
@@ -601,18 +941,20 @@ async function handlePostStream(body, env, ctx) {
     ctx.waitUntil((async () => {
       const t0 = performance.now();
       try {
-        const stub = loadDynamicWorker(env, ctx, tapStep);
-        const ep = stub.getEntrypoint("WeirHookEntrypoint");
-        await withTimeout(
-          ep.runPost({
-            events: tapSnapshot,
-            principal: body.principal,
-            upstream: body.upstream,
-            model: body.model,
-            holdback_bytes: 0,
-          }),
-          tapStep.timeout_ms || 1500,
-        );
+        await runWithStepBudget(tapStep, async () => {
+          const stub = loadDynamicWorker(env, ctx, tapStep);
+          const ep = stub.getEntrypoint("WeirHookEntrypoint");
+          await withTimeout(
+            ep.runPost({
+              events: tapSnapshot,
+              principal: body.principal,
+              upstream: body.upstream,
+              model: body.model,
+              holdback_bytes: 0,
+            }),
+            tapStep.timeout_ms || 1500,
+          );
+        });
         console.log(JSON.stringify({
           event: "weir.tap.complete",
           stage: "post",
@@ -624,7 +966,7 @@ async function handlePostStream(body, env, ctx) {
           event: "weir.tap.error",
           stage: "post",
           interceptor: tapStep.name,
-          error: String(err),
+          error: redactString(String(err)),
           duration_ms: Number((performance.now() - t0).toFixed(3)),
         }));
       }
@@ -643,7 +985,7 @@ async function handlePostStream(body, env, ctx) {
           aborted: true,
           abort_status: 503,
           abort_code: "inline_budget_exceeded",
-          abort_message: `Inline interceptor budget (${budgetMs}ms) exceeded`,
+          abort_message: "Inline interceptor budget exceeded",
           mutated: false,
           events: [],
           timings,
@@ -654,18 +996,20 @@ async function handlePostStream(body, env, ctx) {
 
     const t0 = performance.now();
     try {
-      const stub = loadDynamicWorker(env, ctx, step);
-      const ep = stub.getEntrypoint("WeirHookEntrypoint");
-      const res = await withTimeout(
-        ep.runPost({
-          events: currentEvents,
-          principal: body.principal,
-          upstream: body.upstream,
-          model: body.model,
-          holdback_bytes: step.holdback_bytes || 0,
-        }),
-        step.timeout_ms || 50,
-      );
+      const res = await runWithStepBudget(step, async () => {
+        const stub = loadDynamicWorker(env, ctx, step);
+        const ep = stub.getEntrypoint("WeirHookEntrypoint");
+        return await withTimeout(
+          ep.runPost({
+            events: currentEvents,
+            principal: body.principal,
+            upstream: body.upstream,
+            model: body.model,
+            holdback_bytes: step.holdback_bytes || 0,
+          }),
+          step.timeout_ms || 50,
+        );
+      });
       const elapsed = Number((performance.now() - t0).toFixed(3));
       elapsedInlineBudget += elapsed;
       const canMutate = Boolean(step.manifest?.capabilities?.mutate);
@@ -676,7 +1020,7 @@ async function handlePostStream(body, env, ctx) {
           aborted: true,
           abort_status: res.abort_status || 451,
           abort_code: res.abort_code || "policy_violation",
-          abort_message: res.abort_message || "Aborted by post-inference interceptor",
+          abort_message: redactString(res.abort_message || "Aborted by post-inference interceptor"),
           mutated: false,
           events: [],
           timings,
@@ -694,13 +1038,21 @@ async function handlePostStream(body, env, ctx) {
       const elapsed = Number((performance.now() - t0).toFixed(3));
       elapsedInlineBudget += elapsed;
       const outcome = step.failure === "fail_closed" ? "fail_closed" : "fail_open";
-      timings.push({ id: step.name, mode: "inline", duration_ms: elapsed, outcome, max_batch_ms: elapsed, error: String(err) });
+      const safeErr = redactString(String(err));
+      console.error(JSON.stringify({
+        event: "weir.interceptor.error",
+        stage: "post",
+        interceptor: step.name,
+        outcome,
+        error: safeErr,
+      }));
+      timings.push({ id: step.name, mode: "inline", duration_ms: elapsed, outcome, max_batch_ms: 0, error: safeErr });
       if (step.failure === "fail_closed") {
         return Response.json({
           aborted: true,
           abort_status: 503,
           abort_code: "post_interceptor_error",
-          abort_message: `Post-inference interceptor '${step.name}' failed: ${String(err)}`,
+          abort_message: "Post-inference interceptor failed",
           mutated: false,
           events: [],
           timings,

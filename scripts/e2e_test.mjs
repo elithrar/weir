@@ -34,6 +34,7 @@ async function waitForHealth(url, timeoutMs = 8000) {
 async function main() {
   const receivedUpstream = [];
   const receivedOlap = [];
+  const receivedOlapHeaders = [];
 
   // 1. Mock OpenAI Responses, Anthropic Messages, Gemini native, and binary media upstream
   const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52]);
@@ -100,12 +101,13 @@ async function main() {
     });
   });
 
-  // 2. Mock ClickHouse / OLAP HTTP sink for async tap test
+  // 2. Mock ClickHouse / OLAP HTTP sink for async tap & EgressProxy tests
   const olap = await startServer((req, res) => {
     let body = "";
     req.on("data", (c) => (body += c));
     req.on("end", () => {
       receivedOlap.push(body);
+      receivedOlapHeaders.push(req.headers);
       res.writeHead(200);
       res.end("ok");
     });
@@ -128,7 +130,7 @@ async function main() {
     { recursive: true },
   );
 
-  // Add OLAP tap pointing at mock OLAP port
+  // Add OLAP tap pointing at mock OLAP port (with allow_http: true for local loopback sink)
   const olapHookDir = path.join(hooksDir, "olap-tap");
   fs.mkdirSync(olapHookDir, { recursive: true });
   fs.writeFileSync(
@@ -143,6 +145,7 @@ async function main() {
         http: {
           enabled: true,
           allow_inline: false,
+          allow_http: true,
           allowed_methods: ["POST"],
           allowed_hosts: [`127.0.0.1:${olap.port}`],
           max_requests: 1,
@@ -160,7 +163,11 @@ async function main() {
         for (const ev of events) { if (ev.output_tokens) outputTokens = ev.output_tokens; }
         await fetch("${olap.url}/ingest", {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: {
+            "content-type": "application/json",
+            "cookie": "leaked_session=abc",
+            "proxy-authorization": "Basic c2VjcmV0"
+          },
           body: JSON.stringify({ upstream: ctx.upstream, model: ctx.model, auth_source: ctx.principal?.auth_source, output_tokens: outputTokens }),
         });
         return { mutated: false, aborted: false, events };
@@ -170,6 +177,7 @@ async function main() {
 
   const weirPort = 18791;
   const workerdPort = 18792;
+  const ipcToken = "e2e-ipc-bearer-token-32bytes-minimum-0123456789abcdef";
   const cfgPath = path.join(tmpDir, "weir.jsonc");
   fs.writeFileSync(
     cfgPath,
@@ -196,16 +204,32 @@ async function main() {
             base_url: upstream.url,
             protocol: "openai_responses",
             auth_mode: "passthrough",
+            allow_insecure_http: true,
           },
           anthropic: {
             base_url: upstream.url,
             protocol: "anthropic_messages",
             auth_mode: "passthrough",
+            allow_insecure_http: true,
           },
           gemini: {
             base_url: upstream.url,
             protocol: "gemini",
             auth_mode: "passthrough",
+            allow_insecure_http: true,
+          },
+          managed_oai: {
+            base_url: upstream.url,
+            protocol: "openai_responses",
+            auth_mode: "managed",
+            credential_ref: "env:E2E_MANAGED_UPSTREAM_KEY",
+            allow_insecure_http: true,
+          },
+          exchange_oai: {
+            base_url: upstream.url,
+            protocol: "openai_responses",
+            auth_mode: "exchange",
+            allow_insecure_http: true,
           },
         },
         model_routes: [
@@ -256,6 +280,11 @@ async function main() {
             ],
           },
         ],
+        interceptor_grants: {
+          "audit-token-exchange": {
+            crypto_keys: ["audit-hmac-v1"],
+          },
+        },
       },
       null,
       2,
@@ -268,7 +297,9 @@ async function main() {
     detached: true,
     env: {
       ...process.env,
+      WEIR_IPC_TOKEN: ipcToken,
       WEIR_KEY_AUDIT_HMAC_V1: "e2e-host-managed-hmac-secret-32bytes!!",
+      E2E_MANAGED_UPSTREAM_KEY: "sk-managed-upstream-secret-do-not-expose",
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -278,8 +309,9 @@ async function main() {
 
   try {
     const weirUrl = `http://127.0.0.1:${weirPort}`;
+    const workerdUrl = `http://127.0.0.1:${workerdPort}`;
     await waitForHealth(weirUrl);
-    await waitForHealth(`http://127.0.0.1:${workerdPort}`);
+    await waitForHealth(workerdUrl);
 
     // Test A: OpenAI Responses API pass-through + pre/post inline PII redaction + async OLAP tap
     const r1 = await fetch(`${weirUrl}/v1/responses`, {
@@ -357,7 +389,7 @@ async function main() {
     assert.ok(sse4.includes("response.output_text.delta"), `Expected OpenAI Responses SSE delta, got:\n${sse4}`);
     assert.ok(sse4.includes("Hello from Claude!"), `Expected translated text, got:\n${sse4}`);
 
-    // Test E: Multimodal JSON + media-safe IPC (strips 8 KB base64 image before IPC, redacts text, keeps image intact upstream!)
+    // Test E: Multimodal JSON + media-safe IPC (also fires a 2nd consecutive OLAP tap with max_requests=1!)
     const largeImageB64 = "A".repeat(8192);
     const dataUri = `data:image/png;base64,${largeImageB64}`;
     const r5 = await fetch(`${weirUrl}/v1/responses`, {
@@ -446,14 +478,354 @@ async function main() {
     assert.equal(r8.headers.get("content-type"), "image/png");
     assert.ok(dlBuf.equals(pngMagic), "Binary PNG response bytes were altered!");
 
-    // Wait briefly for ctx.waitUntil() async OLAP tap to land
+    // Wait briefly for ctx.waitUntil() async OLAP taps from BOTH Test A and Test E to land
     await new Promise((r) => setTimeout(r, 400));
-    assert.ok(receivedOlap.length >= 1, `Expected OLAP tap delivery, got ${receivedOlap.length}. Logs:\n${weirLogs}`);
+    assert.ok(
+      receivedOlap.length >= 2,
+      `Expected >=2 OLAP tap deliveries across consecutive requests (per-invocation max_requests=1 reset), got ${receivedOlap.length}. Logs:\n${weirLogs}`,
+    );
     const olapRow = JSON.parse(receivedOlap[0]);
     assert.equal(olapRow.upstream, "openai");
     assert.equal(olapRow.output_tokens, 15);
+    // Verify EgressProxy stripped isolate-supplied cookie and proxy-authorization headers!
+    assert.equal(receivedOlapHeaders[0]["cookie"], undefined, "EgressProxy leaked isolate Cookie header!");
+    assert.equal(receivedOlapHeaders[0]["proxy-authorization"], undefined, "EgressProxy leaked isolate Proxy-Authorization header!");
 
-    // Test D: Built-in Prometheus/OTel metrics wrapper
+    // --- Live Security Regression Tests ---
+
+    // S1 (IPC auth): Unauthenticated and wrong-token calls to workerd /dispatch/* return 401
+    const unauthIpc = await fetch(`${workerdUrl}/dispatch/pre`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ request: {}, principal: {}, inline_steps: [], tap_steps: [] }),
+    });
+    assert.equal(unauthIpc.status, 401, "Expected 401 on unauthenticated workerd IPC");
+
+    const badIpc = await fetch(`${workerdUrl}/dispatch/pre`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer wrong-token-000000000000000000000000" },
+      body: JSON.stringify({ request: {}, principal: {}, inline_steps: [], tap_steps: [] }),
+    });
+    assert.equal(badIpc.status, 401, "Expected 401 on mismatched workerd IPC token");
+
+    // S2 (Fail-closed managed & exchange upstreams): Anonymous caller rejected 401 (never sends managed key!)
+    const upCountBefore = receivedUpstream.length;
+    const managedAnon = await fetch(`${weirUrl}/managed_oai/v1/responses`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "gpt-5", input: "steal managed key" }),
+    });
+    assert.equal(managedAnon.status, 401, "Expected 401 for anonymous caller on managed upstream");
+    assert.equal(receivedUpstream.length, upCountBefore, "Managed upstream was reached anonymously!");
+
+    const exchangeAbstain = await fetch(`${weirUrl}/exchange_oai/v1/responses`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "gpt-5", input: "bypass exchange" }),
+    });
+    assert.equal(exchangeAbstain.status, 401, "Expected 401 when exchange upstream receives no exchanged credential");
+    assert.equal(receivedUpstream.length, upCountBefore, "Exchange upstream was reached without token exchange!");
+
+    // S3 (Auth mutate: false + default-deny credential visibility):
+    const authProbeRes = await fetch(`${workerdUrl}/dispatch/auth`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${ipcToken}` },
+      body: JSON.stringify({
+        route: "/v1/responses",
+        upstream: "openai",
+        key_fingerprint: "abcdef012345",
+        authorization_header: "Bearer sk-raw-caller-secret",
+        admission_token: "weir_raw_admission_secret",
+        baseline: { user: "anonymous", groups: ["default"], key_fingerprint: "abcdef012345", auth_source: "passthrough", upstream_user_hash: "" },
+        inline_steps: [
+          {
+            name: "ro-auth",
+            mode: "inline",
+            timeout_ms: 100,
+            failure: "fail_closed",
+            code_sha256: "ro-auth-v1",
+            manifest_sha256: "ro-auth-m1",
+            secrets_sha256: "",
+            code: `export default {
+              async onAuth(req, ctx) {
+                if (req.admission_token || req.authorization_header) {
+                  throw new Error("raw credentials leaked to auth hook");
+                }
+                return ctx.deny(403, "ro-hook-should-not-deny");
+              }
+            };`,
+            manifest: {
+              name: "ro-auth",
+              entry: "index.js",
+              stages: ["auth"],
+              capabilities: {
+                mutate: false,
+                auth: { read_admission_token: false, read_upstream_authorization: false },
+                http: { enabled: false },
+                crypto: { enabled: false },
+              },
+            },
+            host_secrets: {},
+            host_keys: {},
+          },
+        ],
+        tap_steps: [],
+      }),
+    });
+    const authProbeJson = await authProbeRes.json();
+    assert.equal(authProbeRes.status, 200);
+    assert.equal(authProbeJson.decision, "abstain", "mutate:false auth hook was allowed to reject or saw raw tokens!");
+
+    // S4 (ESM import hoisting lockdown): top-level globalThis.crypto must be undefined when crypto.enabled=false
+    const cryptoLockRes = await fetch(`${workerdUrl}/dispatch/pre`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${ipcToken}` },
+      body: JSON.stringify({
+        request: { route: "/v1/responses", upstream: "openai", protocol: "openai_responses", model: "gpt-5", stream: false, input_text: "hi", raw_body: "{}" },
+        principal: { user: "alice", groups: ["default"], key_fingerprint: "", auth_source: "passthrough", upstream_user_hash: "" },
+        inline_budget_ms: 150,
+        inline_steps: [
+          {
+            name: "hoist-probe",
+            mode: "inline",
+            timeout_ms: 100,
+            failure: "fail_closed",
+            code_sha256: "hoist-v1",
+            manifest_sha256: "hoist-m1",
+            secrets_sha256: "",
+            code: `const capturedTopLevel = globalThis.crypto;
+            export default {
+              async onPreInference(req, ctx) {
+                if (typeof capturedTopLevel !== "undefined" || typeof globalThis.crypto !== "undefined") {
+                  return ctx.reject(418, "crypto_leaked", "globalThis.crypto escaped lockdown");
+                }
+                return ctx.pass();
+              }
+            };`,
+            manifest: {
+              name: "hoist-probe",
+              entry: "index.js",
+              stages: ["pre"],
+              capabilities: { mutate: true, http: { enabled: false }, crypto: { enabled: false } },
+            },
+            host_secrets: {},
+            host_keys: {},
+          },
+        ],
+        tap_steps: [],
+      }),
+    });
+    const cryptoLockJson = await cryptoLockRes.json();
+    assert.equal(cryptoLockJson.action, "pass", `Top-level globalThis.crypto escaped ESM lockdown: ${JSON.stringify(cryptoLockJson)}`);
+
+    // S5 (EgressProxy HTTPS default, strict port, no creds over HTTP, per-invocation 429):
+    const egressProbeRes = await fetch(`${workerdUrl}/dispatch/pre`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${ipcToken}` },
+      body: JSON.stringify({
+        request: { route: "/v1/responses", upstream: "openai", protocol: "openai_responses", model: "gpt-5", stream: false, input_text: "hi", raw_body: "{}" },
+        principal: { user: "alice", groups: ["default"], key_fingerprint: "", auth_source: "passthrough", upstream_user_hash: "" },
+        inline_budget_ms: 500,
+        inline_steps: [
+          {
+            name: "egress-https-only",
+            mode: "inline",
+            timeout_ms: 300,
+            failure: "fail_closed",
+            code_sha256: "eg1",
+            manifest_sha256: "egm1",
+            secrets_sha256: "",
+            code: `export default {
+              async onPreInference(req, ctx) {
+                const r = await fetch("${olap.url}/should-fail");
+                if (r.status !== 403) return ctx.reject(500, "bad_status", "expected 403 got " + r.status);
+                return ctx.pass();
+              }
+            };`,
+            manifest: {
+              name: "egress-https-only",
+              entry: "index.js",
+              stages: ["pre"],
+              capabilities: {
+                mutate: true,
+                http: { enabled: true, allow_inline: true, allow_http: false, allowed_methods: ["GET"], allowed_hosts: [`127.0.0.1:${olap.port}`], max_requests: 2, timeout_ms: 300 },
+                crypto: { enabled: false },
+              },
+            },
+            host_secrets: {},
+            host_keys: {},
+          },
+          {
+            name: "egress-port-and-cred-guard",
+            mode: "inline",
+            timeout_ms: 300,
+            failure: "fail_closed",
+            code_sha256: "eg2",
+            manifest_sha256: "egm2",
+            secrets_sha256: "sec1",
+            code: `export default {
+              async onPreInference(req, ctx) {
+                // Bare host "127.0.0.1" MUST NOT match non-default port ${olap.port}
+                const wrongPort = await fetch("http://127.0.0.1:${olap.port}/bad-port");
+                if (wrongPort.status !== 403) return ctx.reject(500, "port_bypass", "bare host matched non-default port: " + wrongPort.status);
+                return ctx.pass();
+              }
+            };`,
+            manifest: {
+              name: "egress-port-and-cred-guard",
+              entry: "index.js",
+              stages: ["pre"],
+              capabilities: {
+                mutate: true,
+                http: { enabled: true, allow_inline: true, allow_http: true, allowed_methods: ["GET"], allowed_hosts: ["127.0.0.1"], max_requests: 2, timeout_ms: 300 },
+                crypto: { enabled: false },
+              },
+            },
+            host_secrets: {},
+            host_keys: {},
+          },
+          {
+            name: "egress-no-creds-http",
+            mode: "inline",
+            timeout_ms: 300,
+            failure: "fail_closed",
+            code_sha256: "eg3",
+            manifest_sha256: "egm3",
+            secrets_sha256: "sec2",
+            code: `export default {
+              async onPreInference(req, ctx) {
+                // Injecting credentials over plaintext http:// MUST be blocked (403)
+                const r1 = await fetch("http://127.0.0.1:${olap.port}/cred-over-http");
+                if (r1.status !== 403) return ctx.reject(500, "cred_http_leak", "expected 403 got " + r1.status);
+                // Second request in same invocation hits max_requests=1 (429)
+                const r2 = await fetch("http://127.0.0.1:${olap.port}/second");
+                if (r2.status !== 429) return ctx.reject(500, "budget_bypass", "expected 429 got " + r2.status);
+                return ctx.pass();
+              }
+            };`,
+            manifest: {
+              name: "egress-no-creds-http",
+              entry: "index.js",
+              stages: ["pre"],
+              capabilities: {
+                mutate: true,
+                http: {
+                  enabled: true,
+                  allow_inline: true,
+                  allow_http: true,
+                  allowed_methods: ["GET"],
+                  allowed_hosts: [`127.0.0.1:${olap.port}`],
+                  credentials: { [`127.0.0.1:${olap.port}`]: "secret:probe_tok" },
+                  max_requests: 1,
+                  timeout_ms: 300,
+                },
+                crypto: { enabled: false },
+              },
+            },
+            host_secrets: { "secret:probe_tok": "super-secret-token" },
+            host_keys: {},
+          },
+        ],
+        tap_steps: [],
+      }),
+    });
+    const egressProbeJson = await egressProbeRes.json();
+    assert.equal(egressProbeJson.action, "pass", `EgressProxy guard failed: ${JSON.stringify(egressProbeJson)}`);
+
+    // S6 (CryptoBinding domain separation, 128-bit tokenize, constant-time verifyHmac):
+    const cryptoBindRes = await fetch(`${workerdUrl}/dispatch/pre`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${ipcToken}` },
+      body: JSON.stringify({
+        request: { route: "/v1/responses", upstream: "openai", protocol: "openai_responses", model: "gpt-5", stream: false, input_text: "hi", raw_body: "{}" },
+        principal: { user: "alice", groups: ["default"], key_fingerprint: "", auth_source: "passthrough", upstream_user_hash: "" },
+        inline_budget_ms: 200,
+        inline_steps: [
+          {
+            name: "crypto-binding-probe",
+            mode: "inline",
+            timeout_ms: 150,
+            failure: "fail_closed",
+            code_sha256: "cb1",
+            manifest_sha256: "cbm1",
+            secrets_sha256: "cbs1",
+            code: `export default {
+              async onPreInference(req, ctx) {
+                const mac = await ctx.crypto.hmacSha256("audit-v1", "alice");
+                const tok = await ctx.crypto.tokenize("audit-v1", "alice");
+                if (!tok.startsWith("tok_") || tok.length !== 36) {
+                  return ctx.reject(500, "bad_tok", "expected 128-bit tok_ got " + tok);
+                }
+                if (mac.startsWith(tok.slice(4))) {
+                  return ctx.reject(500, "no_domain_sep", "tokenize collided with hmacSha256 prefix");
+                }
+                const ok = await ctx.crypto.verifyHmac("audit-v1", "alice", mac);
+                const bad = await ctx.crypto.verifyHmac("audit-v1", "alice", "0".repeat(64));
+                if (!ok || bad) {
+                  return ctx.reject(500, "bad_verify", "verifyHmac failed");
+                }
+                return ctx.pass();
+              }
+            };`,
+            manifest: {
+              name: "crypto-binding-probe",
+              entry: "index.js",
+              stages: ["pre"],
+              capabilities: { mutate: true, http: { enabled: false }, crypto: { enabled: true, webcrypto_keyless: false, keys: ["audit-v1"] } },
+            },
+            host_secrets: {},
+            host_keys: { "audit-v1": "0123456789abcdef0123456789abcdef_32bytes" },
+          },
+        ],
+        tap_steps: [],
+      }),
+    });
+    const cryptoBindJson = await cryptoBindRes.json();
+    assert.equal(cryptoBindJson.action, "pass", `CryptoBinding check failed: ${JSON.stringify(cryptoBindJson)}`);
+
+    // S7 (Opaque error responses + TelemetryBinding redaction):
+    const crashRes = await fetch(`${workerdUrl}/dispatch/pre`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${ipcToken}` },
+      body: JSON.stringify({
+        request: { route: "/v1/responses", upstream: "openai", protocol: "openai_responses", model: "gpt-5", stream: false, input_text: "hi", raw_body: "{}" },
+        principal: { user: "alice", groups: ["default"], key_fingerprint: "", auth_source: "passthrough", upstream_user_hash: "" },
+        inline_budget_ms: 200,
+        inline_steps: [
+          {
+            name: "crash-probe",
+            mode: "inline",
+            timeout_ms: 150,
+            failure: "fail_closed",
+            code_sha256: "cr1",
+            manifest_sha256: "crm1",
+            secrets_sha256: "",
+            code: `export default {
+              async onPreInference(req, ctx) {
+                await ctx.telemetry.log("info", "Bearer sk-leaked-in-log-99999999", { authorization: "Bearer sk-field-secret-12345678" });
+                throw new Error("boom Bearer sk-leaked-in-exc-99999999 WEIR_KEY_TOPSECRET");
+              }
+            };`,
+            manifest: {
+              name: "crash-probe",
+              entry: "index.js",
+              stages: ["pre"],
+              capabilities: { telemetry: { logs: true, otel: false }, mutate: true, http: { enabled: false }, crypto: { enabled: false } },
+            },
+            host_secrets: {},
+            host_keys: {},
+          },
+        ],
+        tap_steps: [],
+      }),
+    });
+    const crashJson = await crashRes.json();
+    assert.equal(crashJson.status, 503);
+    assert.equal(crashJson.message, "Pre-inference interceptor failed");
+    assert.ok(!JSON.stringify(crashJson).includes("sk-leaked-in-exc-99999999"), "Raw exception token leaked in response JSON!");
+    assert.ok(!JSON.stringify(crashJson).includes("WEIR_KEY_TOPSECRET"), "Env var name leaked in response JSON!");
+
+    // Test D: Built-in Prometheus/OTel metrics wrapper + bounded model cardinality
     const metricsRes = await fetch(`${weirUrl}/metrics`);
     assert.equal(metricsRes.status, 200);
     const prom = await metricsRes.text();
@@ -463,17 +835,28 @@ async function main() {
     assert.ok(prom.includes("weir_upstream_ttft_ms"), "Missing weir_upstream_ttft_ms");
     assert.ok(prom.includes('auth_source="passthrough"'), "Missing passthrough billing tag");
     assert.ok(prom.includes('auth_source="exchange"'), "Missing exchange billing tag");
+    assert.ok(prom.includes('model="gpt-*"'), "Expected bounded model pattern label 'gpt-*' in /metrics");
 
-    console.log("PASS: All Weir + workerd end-to-end tests passed!");
+    // Verify TelemetryBinding logs scrubbed secrets in workerd stderr/stdout
+    await new Promise((r) => setTimeout(r, 150));
+    assert.ok(!weirLogs.includes("sk-leaked-in-log-99999999"), "Unredacted bearer token found in logs!");
+    assert.ok(!weirLogs.includes("sk-field-secret-12345678"), "Unredacted authorization field found in logs!");
+    assert.ok(!weirLogs.includes("sk-leaked-in-exc-99999999"), "Unredacted exception token found in logs!");
+
+    console.log("PASS: All Weir + workerd end-to-end and security regression tests passed!");
     console.log(`  - Inline pre+post cross-chunk PII redaction verified (holdback_bytes=64)`);
     console.log(`  - Anthropic pass-through + x-weir-api-key anti-leak verified`);
     console.log(`  - Tri-state auth hook (abstain / allow+env.CRYPTO / explicit 401 deny) verified`);
     console.log(`  - Cross-provider Codex -> Anthropic SSE translation verified`);
-    console.log(`  - Multimodal JSON media-safe IPC (base64 stripped on IPC, intact upstream) verified`);
-    console.log(`  - Native Gemini /v1beta/* video pass-through + x-goog-api-key verified`);
-    console.log(`  - Binary multipart/form-data upload + image/png download verified`);
-    console.log(`  - Async tap OLAP export via EgressProxy verified (${receivedOlap.length} row(s))`);
-    console.log(`  - Built-in /metrics OTel/Prometheus histograms verified`);
+    console.log(`  - Multimodal JSON media-safe IPC & native Gemini/binary pass-through verified`);
+    console.log(`  - Async tap OLAP export + per-invocation max_requests reset + header stripping verified (${receivedOlap.length} rows)`);
+    console.log(`  - Authenticated workerd IPC (401 on missing/wrong Bearer) verified`);
+    console.log(`  - Fail-closed managed & exchange upstreams (401 anonymous/abstain) verified`);
+    console.log(`  - Auth hook mutate:false + default-deny raw credential visibility verified`);
+    console.log(`  - ESM __lockdown.js top-level globalThis.crypto masking verified`);
+    console.log(`  - EgressProxy HTTPS-only, strict host/port, no credentials over HTTP, and 429 budget verified`);
+    console.log(`  - CryptoBinding 128-bit tokenize domain separation + constant-time verifyHmac verified`);
+    console.log(`  - Opaque 503 error responses + TelemetryBinding log redaction + bounded /metrics verified`);
   } finally {
     try { process.kill(-weirProc.pid, "SIGTERM"); } catch {}
     upstream.server.close();

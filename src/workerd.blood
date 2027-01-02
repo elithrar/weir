@@ -1,7 +1,13 @@
 namespace weir.workerd
 
+pub struct DispatchError {
+    pub status: u16
+    pub message: str
+}
+
 /// Wire descriptor sent to the `workerd` Dispatcher for each matched interceptor.
-@derive(std.Json, Eq, Show)
+/// Uses a redacted `Show` implementation so `host_secrets` and `host_keys` never leak.
+@derive(std.Json, Eq)
 pub struct WireInterceptor {
     pub name: str
     pub mode: str
@@ -17,7 +23,17 @@ pub struct WireInterceptor {
     pub host_keys: Map<str, str> = Map.new()
 }
 
-@derive(std.Json, Eq, Show)
+impl std.Show for WireInterceptor {
+    fn show(x: Self, mut out: str) {
+        out.push("WireInterceptor(name=")
+        out.push(x.name)
+        out.push(", mode=")
+        out.push(x.mode)
+        out.push(", host_secrets=[REDACTED], host_keys=[REDACTED])")
+    }
+}
+
+@derive(std.Json, Eq)
 pub struct AuthDispatchRequest {
     pub route: str
     pub upstream: str
@@ -25,7 +41,18 @@ pub struct AuthDispatchRequest {
     pub authorization_header: str
     pub admission_token: str
     pub baseline: weir.auth.Principal
-    pub steps: Vec<WireInterceptor>
+    pub inline_steps: Vec<WireInterceptor> = []
+    pub tap_steps: Vec<WireInterceptor> = []
+}
+
+impl std.Show for AuthDispatchRequest {
+    fn show(x: Self, mut out: str) {
+        out.push("AuthDispatchRequest(route=")
+        out.push(x.route)
+        out.push(", upstream=")
+        out.push(x.upstream)
+        out.push(", authorization_header=[REDACTED], admission_token=[REDACTED])")
+    }
 }
 
 @derive(std.Json, Eq, Show)
@@ -38,7 +65,7 @@ pub struct StepTiming {
     pub error: str = ""
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, Eq)
 pub struct AuthDispatchResponse {
     pub decision: str = "abstain"
     pub status: u16 = 403
@@ -48,6 +75,16 @@ pub struct AuthDispatchResponse {
     pub upstream_auth_header: str = ""
     pub upstream_auth_value: str = ""
     pub timings: Vec<StepTiming> = []
+}
+
+impl std.Show for AuthDispatchResponse {
+    fn show(x: Self, mut out: str) {
+        out.push("AuthDispatchResponse(decision=")
+        out.push(x.decision)
+        out.push(", status=")
+        out.push(std.text.show(x.status))
+        out.push(", upstream_auth_value=[REDACTED])")
+    }
 }
 
 @derive(std.Json, Eq, Show)
@@ -93,9 +130,40 @@ pub struct PostStreamDispatchResponse {
     pub timings: Vec<StepTiming> = []
 }
 
+/// Generates 32 cryptographically random bytes encoded as 64 lowercase hex characters.
+pub fn generate_random_token() -> str needs { std.sys.Random } fails { weir.config.ConfigError } {
+    let raw: Vec<u8> = std.sys.Random.bytes(32) catch {
+        std.os.Errno { .. } => fail weir.config.ConfigError { message: "failed to read OS CSPRNG bytes" }
+    }
+    std.enc.hex_str(raw.view_of())
+}
+
+/// Escapes a string literal for Cap'n Proto text format (defense-in-depth beyond `config.validate`).
+priv fn capnp_escape(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '\\' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else if b == '\r' || b == '\n' || b == 0 {
+            // Drop control characters entirely
+            ()
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => ""
+    }
+}
+
 /// Generates a valid `workerd.capnp` file from Weir's static `WeirConfig`.
 /// Grants `egress-net` ONLY to the trusted Dispatcher/EgressProxy; every Dynamic Worker
 /// gets `globalOutbound: null` or `EgressProxy` per its JSONC manifest.
+/// Binds `IPC_TOKEN` from the `WEIR_IPC_TOKEN` environment variable so secrets never touch disk.
 pub fn generate_capnp(cfg: weir.config.WeirConfig, dispatcher_path: str) -> str {
     let allow_list = if cfg.workerd.allow_private {
         "[\"public\", \"private\"]"
@@ -105,15 +173,12 @@ pub fn generate_capnp(cfg: weir.config.WeirConfig, dispatcher_path: str) -> str 
 
     let deny_items: Vec<str> = []
     for cidr in cfg.workerd.deny_cidrs {
-        deny_items.push("\"${cidr}\"")
+        deny_items.push("\"${capnp_escape(cidr)}\"")
     }
     let deny_joined = std.text.join(deny_items, ", ")
 
-    let sock_addr = if !cfg.server.workerd_socket.is_empty() {
-        "unix:${cfg.server.workerd_socket}"
-    } else {
-        cfg.server.workerd_addr.clone()
-    }
+    let sock_addr = capnp_escape(cfg.server.workerd_addr)
+    let safe_disp = capnp_escape(dispatcher_path)
 
     let mem_mb = cfg.workerd.isolate_memory_mb
     let out: str = ""
@@ -131,45 +196,69 @@ pub fn generate_capnp(cfg: weir.config.WeirConfig, dispatcher_path: str) -> str 
     out.push("  ],\n")
     out.push(");\n\n")
     out.push("const dispatcherWorker :Workerd.Worker = (\n")
-    out.push("  modules = [(name = \"dispatcher.js\", esModule = embed \"${dispatcher_path}\")],\n")
+    out.push("  modules = [(name = \"dispatcher.js\", esModule = embed \"${safe_disp}\")],\n")
     out.push("  compatibilityDate = \"2026-12-29\",\n")
     out.push("  globalOutbound = \"egress-net\",\n")
     out.push("  bindings = [\n")
     out.push("    (name = \"LOADER\", workerLoader = (id = \"weir-interceptors\", limits = (memoryMb = ${mem_mb}))),\n")
+    out.push("    (name = \"IPC_TOKEN\", fromEnvironment = \"WEIR_IPC_TOKEN\"),\n")
     out.push("  ],\n")
     out.push(");\n")
     out
 }
 
-/// Resolves matched steps against the loaded interceptor bundle map and hydrates
-/// host-only secrets/keys for `EgressProxy` and `CryptoBinding` (never exposed to isolates).
+/// Resolves matched steps against the loaded interceptor bundle map and hydrates ONLY
+/// ops-granted host secrets (`secret:<name>` -> `WEIR_SECRET_*`) and >= 32-byte host crypto keys.
+/// Never falls back to arbitrary `env:` or `file:` references from untrusted manifests.
 pub fn resolve_wire_steps(
     steps: Vec<weir.config.InterceptorStep>,
     loaded: Map<str, weir.config.LoadedInterceptor>,
-) -> Vec<WireInterceptor> needs { std.sys.Env, std.sys.Fs } {
+    grants: Map<str, weir.config.InterceptorGrant>,
+) -> Vec<WireInterceptor> needs { std.sys.Env } {
     let out: Vec<WireInterceptor> = []
     for step in steps {
         if loaded.get_view(step.interceptor) is .Some(li) {
+            let grant_opt = grants.get_view(li.name)
+
             let h_secrets: Map<str, str> = Map.new()
             let sec_fp: str = ""
-            let ckeys = li.manifest.capabilities.http.credentials.keys_view()
+            let ckeys_raw = li.manifest.capabilities.http.credentials.keys_view()
+            let ckeys: Vec<str> = []
+            for ck in ckeys_raw {
+                ckeys.push(ck.clone())
+            }
+            ckeys.sort()
             for host in ckeys {
                 if li.manifest.capabilities.http.credentials.get_view(host) is .Some(cred_ref) {
-                    let val = resolve_host_secret(cred_ref.to_owned())
-                    if !val.is_empty() {
-                        sec_fp.push("${cred_ref}:${weir.config.sha256_hex(val)};")
-                        h_secrets.insert(cred_ref.to_owned(), move val)
+                    let cred_owned = cred_ref.to_owned()
+                    let is_granted = match grant_opt {
+                        .Some(g) => g.secrets.contains(cred_owned)
+                        .None => false
+                    }
+                    if is_granted {
+                        let val = resolve_host_secret(cred_owned.clone())
+                        if !val.is_empty() {
+                            sec_fp.push("${cred_owned}:${weir.config.sha256_hex(val)};")
+                            h_secrets.insert(move cred_owned, move val)
+                        }
                     }
                 }
             }
 
             let h_keys: Map<str, str> = Map.new()
             for kref in li.manifest.capabilities.crypto.keys {
-                let env_name = "WEIR_KEY_${to_env_ident(kref)}"
-                let val = std.sys.Env.var(env_name) ?? ""
-                if !val.is_empty() {
-                    sec_fp.push("key:${kref}:${weir.config.sha256_hex(val)};")
-                    h_keys.insert(kref.clone(), move val)
+                let is_granted = match grant_opt {
+                    .Some(g) => g.crypto_keys.contains(kref)
+                    .None => false
+                }
+                if is_granted {
+                    let env_name = "WEIR_KEY_${to_env_ident(kref)}"
+                    let val = std.sys.Env.var(env_name) ?? ""
+                    // Enforce >= 32-byte key material for HMAC-SHA256 host keys
+                    if val.len() >= 32 {
+                        sec_fp.push("key:${kref}:${weir.config.sha256_hex(val)};")
+                        h_keys.insert(kref.clone(), move val)
+                    }
                 }
             }
 
@@ -192,13 +281,15 @@ pub fn resolve_wire_steps(
     out
 }
 
-priv fn resolve_host_secret(cred_ref: str) -> str needs { std.sys.Env, std.sys.Fs } {
-    if cred_ref.starts_with("secret:") {
+/// Resolves ONLY `secret:<name>` references to `WEIR_SECRET_<NAME>` env vars.
+/// Explicitly refuses `env:` and `file:` references so untrusted manifests cannot read host secrets.
+pub fn resolve_host_secret(cred_ref: str) -> str needs { std.sys.Env } {
+    if cred_ref.starts_with("secret:") && cred_ref.len() > 7 {
         let name = cred_ref[7..cred_ref.len()].clone()
         let env_name = "WEIR_SECRET_${to_env_ident(name)}"
         return std.sys.Env.var(env_name) ?? ""
     }
-    weir.auth.resolve_credential_ref(cred_ref)
+    ""
 }
 
 priv fn to_env_ident(s: str) -> str {
@@ -220,19 +311,30 @@ priv fn to_env_ident(s: str) -> str {
     }
 }
 
-/// Calls `POST http://<workerd_addr>/dispatch/auth` and records built-in OTel/Prometheus timings.
+priv fn with_ipc_auth(move req: http.ClientRequest, ipc_token: str) -> http.ClientRequest {
+    let fallback = req.clone()
+    req.with_header("authorization", "Bearer ${ipc_token}") catch {
+        _ => fallback
+    }
+}
+
+/// Calls `POST http://<workerd_addr>/dispatch/auth` with Bearer IPC auth and records built-in timings.
 pub fn dispatch_auth(
     workerd_addr: str,
+    ipc_token: str,
     payload: AuthDispatchRequest,
     m: weir.telemetry.WeirMetrics,
-) -> AuthDispatchResponse needs { http.Client } fails { http.ClientError, std.json.Bad } {
+) -> AuthDispatchResponse needs { http.Client } fails { http.ClientError, std.json.Bad, DispatchError } {
     let t0 = std.perf.now_ns()
     let url = "http://${workerd_addr}/dispatch/auth"
-    let req = http.ClientRequest.post(url).with_json<AuthDispatchRequest>(payload)
+    let req = with_ipc_auth(http.ClientRequest.post(url).with_json<AuthDispatchRequest>(payload), ipc_token)
     let resp = http.Client.execute(req)?
     let elapsed_ms = weir.telemetry.ns_to_ms(std.perf.now_ns() - t0)
     m.record_ipc("auth", elapsed_ms)
 
+    if resp.status != 200 {
+        fail DispatchError { status: resp.status, message: "workerd IPC auth dispatch rejected" }
+    }
     let body = resp.text()?
     let parsed = std.json.decode<AuthDispatchResponse>(body)?
     for t in parsed.timings {
@@ -241,19 +343,23 @@ pub fn dispatch_auth(
     parsed
 }
 
-/// Calls `POST http://<workerd_addr>/dispatch/pre` and records built-in OTel/Prometheus timings.
+/// Calls `POST http://<workerd_addr>/dispatch/pre` with Bearer IPC auth and records built-in timings.
 pub fn dispatch_pre(
     workerd_addr: str,
+    ipc_token: str,
     payload: PreDispatchRequest,
     m: weir.telemetry.WeirMetrics,
-) -> PreDispatchResponse needs { http.Client } fails { http.ClientError, std.json.Bad } {
+) -> PreDispatchResponse needs { http.Client } fails { http.ClientError, std.json.Bad, DispatchError } {
     let t0 = std.perf.now_ns()
     let url = "http://${workerd_addr}/dispatch/pre"
-    let req = http.ClientRequest.post(url).with_json<PreDispatchRequest>(payload)
+    let req = with_ipc_auth(http.ClientRequest.post(url).with_json<PreDispatchRequest>(payload), ipc_token)
     let resp = http.Client.execute(req)?
     let elapsed_ms = weir.telemetry.ns_to_ms(std.perf.now_ns() - t0)
     m.record_ipc("pre", elapsed_ms)
 
+    if resp.status != 200 {
+        fail DispatchError { status: resp.status, message: "workerd IPC pre dispatch rejected" }
+    }
     let body = resp.text()?
     let parsed = std.json.decode<PreDispatchResponse>(body)?
     for t in parsed.timings {
@@ -262,20 +368,24 @@ pub fn dispatch_pre(
     parsed
 }
 
-/// Calls `POST http://<workerd_addr>/dispatch/post-stream` and records per-interceptor + chunk timings.
+/// Calls `POST http://<workerd_addr>/dispatch/post-stream` with Bearer IPC auth and records timings.
 pub fn dispatch_post_stream(
     workerd_addr: str,
+    ipc_token: str,
     payload: PostStreamDispatchRequest,
     upstream: str,
     m: weir.telemetry.WeirMetrics,
-) -> PostStreamDispatchResponse needs { http.Client } fails { http.ClientError, std.json.Bad } {
+) -> PostStreamDispatchResponse needs { http.Client } fails { http.ClientError, std.json.Bad, DispatchError } {
     let t0 = std.perf.now_ns()
     let url = "http://${workerd_addr}/dispatch/post-stream"
-    let req = http.ClientRequest.post(url).with_json<PostStreamDispatchRequest>(payload)
+    let req = with_ipc_auth(http.ClientRequest.post(url).with_json<PostStreamDispatchRequest>(payload), ipc_token)
     let resp = http.Client.execute(req)?
     let elapsed_ms = weir.telemetry.ns_to_ms(std.perf.now_ns() - t0)
     m.record_ipc("post", elapsed_ms)
 
+    if resp.status != 200 {
+        fail DispatchError { status: resp.status, message: "workerd IPC post dispatch rejected" }
+    }
     let body = resp.text()?
     let parsed = std.json.decode<PostStreamDispatchResponse>(body)?
     for t in parsed.timings {

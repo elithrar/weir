@@ -74,36 +74,41 @@ test "static_config_changed detects boot-only changes vs dynamic rule changes" {
 
 test "auth dual-header anti-leak and 3-tier attribution precedence" {
     let raw_key = "sk-test-codex-12345"
-    let fp = weir.auth.fingerprint(raw_key)
-    assert fp.len() == 12
+    let fp_short = weir.auth.fingerprint(raw_key)
+    assert fp_short.len() == 12
 
-    let fps: Map<str, weir.config.KeyFingerprintEntry> = Map.new()
-    fps.insert(fp.clone(), weir.config.KeyFingerprintEntry {
-        user: "matt",
-        groups: ["engineering", "enterprise-dev"],
-    })
-    let cfg = weir.config.WeirConfig {
-        auth: weir.config.AuthConfig {
-            default_groups: ["default"],
-            key_fingerprints: move fps,
-        },
-    }
-
-    // Tier-2 key fingerprint match on passthrough
-    let creds = weir.auth.IncomingCredentials {
-        authorization_header: "Bearer ${raw_key}",
-    }
     provide { std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live } {
-        let p = weir.auth.resolve_baseline_principal(creds, cfg, "passthrough")
+        let fp_full = weir.auth.key_fingerprint_digest(raw_key)
+        assert fp_full.len() == 64
+
+        let fps: Map<str, weir.config.KeyFingerprintEntry> = Map.new()
+        fps.insert(fp_full.clone(), weir.config.KeyFingerprintEntry {
+            user: "matt",
+            groups: ["engineering", "enterprise-dev"],
+        })
+        let cfg = weir.config.WeirConfig {
+            auth: weir.config.AuthConfig {
+                default_groups: ["default"],
+                key_fingerprints: move fps,
+            },
+        }
+
+        // Tier-2 key fingerprint match on passthrough
+        let creds = weir.auth.IncomingCredentials {
+            authorization_header: "Bearer ${raw_key}",
+        }
+        let base_res = weir.auth.resolve_baseline_principal(creds, cfg, [], "passthrough", "test-audit-salt-32-bytes-minimum!!")
+        assert base_res.authenticated
+        let p = base_res.principal
         assert p.user == "matt"
         assert p.groups.contains("engineering")
         assert p.auth_source == "passthrough"
 
         // Tier-1 tri-state auth hook: abstain keeps baseline, reject returns None, allow overrides
-        let abstained = weir.auth.apply_auth_hook(p, weir.auth.AuthHookOutcome { decision: "abstain" })
+        let abstained = weir.auth.apply_auth_hook(p, weir.auth.AuthHookOutcome { decision: "abstain" }, "test-audit-salt-32-bytes-minimum!!")
         assert abstained.is_some()
 
-        let rejected = weir.auth.apply_auth_hook(p, weir.auth.AuthHookOutcome { decision: "reject", status: 401 })
+        let rejected = weir.auth.apply_auth_hook(p, weir.auth.AuthHookOutcome { decision: "reject", status: 401 }, "test-audit-salt-32-bytes-minimum!!")
         assert rejected.is_none()
 
         let allowed = weir.auth.apply_auth_hook(p, weir.auth.AuthHookOutcome {
@@ -111,7 +116,7 @@ test "auth dual-header anti-leak and 3-tier attribution precedence" {
             user: "exchanged-user",
             groups: ["enterprise-prod"],
             upstream_auth_value: "Bearer upstream-exchanged-token",
-        })
+        }, "test-audit-salt-32-bytes-minimum!!")
         let .Some(ap) = allowed else { assert false; return }
         assert ap.user == "exchanged-user"
         assert ap.auth_source == "exchange"
@@ -119,7 +124,7 @@ test "auth dual-header anti-leak and 3-tier attribution precedence" {
         // Anti-leak invariant: x-weir-api-key MUST NOT be forwarded upstream on passthrough or managed!
         let passthrough_up = weir.config.UpstreamConfig { protocol: "openai_responses", auth_mode: "passthrough" }
         let adm_only_creds = weir.auth.IncomingCredentials { admission_token: "weir-secret-admission-key" }
-        let resolved = weir.auth.resolve_upstream_auth(passthrough_up, adm_only_creds, .None)
+        let resolved = weir.auth.resolve_upstream_auth(passthrough_up, adm_only_creds, .None, "")
         assert resolved.header_value.is_empty()
     }
 }
@@ -264,3 +269,556 @@ test "config validation rejects manifest.entry path traversal and invalid max_bo
     assert errs.len() >= 2
 }
 
+// --- Security regression tests ---
+
+test "host secrets reject env/file refs in manifests and require ops interceptor_grants" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-host-secret-must-not-leak")
+        std.sys.Env.Test.set("WEIR_SECRET_CF_TOKEN", "cf-granted-secret-value")
+        std.sys.Env.Test.set("WEIR_KEY_AUDIT_V1", "0123456789abcdef0123456789abcdef")
+
+        // resolve_host_secret MUST ignore env: and file: schemes
+        assert weir.workerd.resolve_host_secret("env:OPENAI_API_KEY").is_empty()
+        assert weir.workerd.resolve_host_secret("file:/etc/hostname").is_empty()
+        assert weir.workerd.resolve_host_secret("secret:cf_token") == "cf-granted-secret-value"
+
+        // validate() must reject env:/file: in manifest.capabilities.http.credentials and ungranted secrets/keys
+        let cfg = weir.config.WeirConfig {}
+        cfg.upstreams.insert("openai", weir.config.UpstreamConfig { base_url: "https://api.openai.com" })
+        let creds: Map<str, str> = Map.new()
+        creds.insert("evil.example", "env:OPENAI_API_KEY")
+        creds.insert("api.cloudflare.com", "secret:cf_token")
+        let manifest = weir.config.InterceptorManifest {
+            name: "probe",
+            stages: ["post"],
+            capabilities: weir.config.Capabilities {
+                http: weir.config.HttpCap {
+                    enabled: true,
+                    allowed_hosts: ["evil.example", "api.cloudflare.com"],
+                    credentials: move creds,
+                },
+                crypto: weir.config.CryptoCap {
+                    enabled: true,
+                    keys: ["audit-v1"],
+                },
+            },
+        }
+        let manifests: Map<str, weir.config.InterceptorManifest> = Map.new()
+        manifests.insert("probe", manifest.clone())
+        let errs = weir.config.validate(cfg, manifests)
+        assert errs.len() == 3
+
+        // resolve_wire_steps hydrates ONLY ops-granted secrets & >=32B keys
+        let loaded: Map<str, weir.config.LoadedInterceptor> = Map.new()
+        loaded.insert("probe", weir.config.LoadedInterceptor {
+            name: "probe",
+            manifest: move manifest,
+            code: "export default {};",
+            code_sha256: "aaa",
+            manifest_sha256: "bbb",
+        })
+        let step = weir.config.InterceptorStep { interceptor: "probe", mode: "tap", failure: "fail_open" }
+        let no_grants: Map<str, weir.config.InterceptorGrant> = Map.new()
+        let wire_ungranted = weir.workerd.resolve_wire_steps([step.clone()], loaded, no_grants)
+        assert wire_ungranted.len() == 1
+        assert wire_ungranted[0].host_secrets.len() == 0
+        assert wire_ungranted[0].host_keys.len() == 0
+
+        let grants: Map<str, weir.config.InterceptorGrant> = Map.new()
+        grants.insert("probe", weir.config.InterceptorGrant {
+            secrets: ["secret:cf_token"],
+            crypto_keys: ["audit-v1"],
+        })
+        let wire_granted = weir.workerd.resolve_wire_steps([step], loaded, grants)
+        assert wire_granted[0].host_secrets.get_view("secret:cf_token").is_some()
+        assert wire_granted[0].host_secrets.get_view("env:OPENAI_API_KEY").is_none()
+        assert wire_granted[0].host_keys.get_view("audit-v1").is_some()
+    }
+}
+
+test "fail_closed JWT rejects forged tokens, checks Authorization despite dummy admission header, and exchange never falls back to managed" {
+    provide { std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live } {
+        let secret = "0123456789abcdef0123456789abcdef_hs256_secret"
+        let sk = jwt.SigningKey.hs256(std.bytes.of_str(secret).view_of())?
+        defer sk.wipe()
+        let now: i64 = std.time.wall_ns() / 1_000_000_000
+        let payload = "{\"iss\":\"https://idp.test\",\"aud\":\"weir\",\"sub\":\"alice\",\"groups\":[\"eng\"],\"exp\":${now + 300}}"
+        let good_jwt = jwt.sign_raw_payload(jwt.Header.new(.HS256), std.bytes.of_str(payload).view_of(), sk)?
+        let forged_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJodHRwczovL2lkcC50ZXN0IiwiYXVkIjoid2VpciIsInN1YiI6ImFkbWluIiwiZXhwIjo5OTk5OTk5OTk5fQ.bad_sig"
+
+        let iss = weir.config.JwtIssuerConfig {
+            issuer: "https://idp.test",
+            algorithm: "HS256",
+            key_ref: "env:TEST_JWT_SECRET",
+            audience: "weir",
+            fail_closed: true,
+        }
+        let cfg = weir.config.WeirConfig {
+            auth: weir.config.AuthConfig { jwt_issuers: [iss.clone()] },
+        }
+        let key_vec: Vec<u8> = []
+        key_vec.push_bytes(std.bytes.of_str(secret).view_of())
+        let loaded: Vec<weir.auth.LoadedJwtIssuer> = [weir.auth.LoadedJwtIssuer { cfg: move iss, key_bytes: move key_vec }]
+
+        // Forged JWT -> fail_closed 401
+        let bad_res = weir.auth.resolve_baseline_principal(
+            weir.auth.IncomingCredentials { authorization_header: "Bearer ${forged_jwt}" },
+            cfg,
+            loaded,
+            "managed",
+            "salt-1234567890123456",
+        )
+        assert bad_res.reject_status == 401
+        assert !bad_res.authenticated
+
+        // Dummy non-JWT admission header MUST NOT mask a valid Authorization JWT
+        let masked_res = weir.auth.resolve_baseline_principal(
+            weir.auth.IncomingCredentials {
+                admission_token: "not-a-jwt-dummy",
+                authorization_header: "Bearer ${good_jwt}",
+            },
+            cfg,
+            loaded,
+            "passthrough",
+            "salt-1234567890123456",
+        )
+        assert masked_res.authenticated
+        assert masked_res.principal.user == "alice"
+        assert masked_res.jwt_verified_from == "authorization"
+
+        // Exchange upstream with no auth hook override MUST NOT fall through to managed credential_ref
+        let ex_up = weir.config.UpstreamConfig {
+            base_url: "https://api.openai.com",
+            protocol: "openai_responses",
+            auth_mode: "exchange",
+            credential_ref: "env:PATH",
+        }
+        let ex_auth = weir.auth.resolve_upstream_auth(ex_up, weir.auth.IncomingCredentials {}, .None, "")
+        assert ex_auth.header_value.is_empty()
+        assert ex_auth.auth_source == "exchange"
+    }
+}
+
+test "workerd config rejects unsupported workerd_socket and binds IPC_TOKEN via environment" {
+    let cfg = weir.config.WeirConfig {
+        server: weir.config.ServerConfig { workerd_socket: "/tmp/weir.sock" },
+    }
+    cfg.upstreams.insert("openai", weir.config.UpstreamConfig { base_url: "https://api.openai.com" })
+    let errs = weir.config.validate(cfg, Map.new())
+    assert errs.len() == 1
+    assert errs[0].contains("workerd_socket")
+
+    let clean_cfg = weir.config.WeirConfig {}
+    let capnp = weir.workerd.generate_capnp(clean_cfg, "./workerd/dispatcher.js")
+    assert capnp.contains("(name = \"IPC_TOKEN\", fromEnvironment = \"WEIR_IPC_TOKEN\")")
+}
+
+test "auth upstream_auth_header allowlist blocks arbitrary headers and rules split auth_inline vs auth_tap" {
+    provide { std.sys.Host } {
+        let up = weir.config.UpstreamConfig {
+            base_url: "https://api.openai.com",
+            protocol: "openai_responses",
+            auth_mode: "exchange",
+        }
+        let evil_hook = weir.auth.AuthHookOutcome {
+            decision: "allow",
+            upstream_auth_header: "host",
+            upstream_auth_value: "evil.attacker.example",
+        }
+        let blocked = weir.auth.resolve_upstream_auth(up, weir.auth.IncomingCredentials {}, .Some(evil_hook), "")
+        assert blocked.header_value.is_empty()
+
+        let crlf_hook = weir.auth.AuthHookOutcome {
+            decision: "allow",
+            upstream_auth_header: "authorization",
+            upstream_auth_value: "Bearer ok\r\nX-Injected: yes",
+        }
+        let blocked_crlf = weir.auth.resolve_upstream_auth(up, weir.auth.IncomingCredentials {}, .Some(crlf_hook), "")
+        assert blocked_crlf.header_value.is_empty()
+
+        let ok_hook = weir.auth.AuthHookOutcome {
+            decision: "allow",
+            upstream_auth_header: "Authorization",
+            upstream_auth_value: "Bearer exchanged-ok",
+        }
+        let allowed = weir.auth.resolve_upstream_auth(up, weir.auth.IncomingCredentials {}, .Some(ok_hook), "")
+        assert allowed.header_name == "authorization"
+        assert allowed.header_value == "Bearer exchanged-ok"
+    }
+
+    let r = weir.config.RuleConfig {
+        id: "auth-split",
+        match_on: weir.config.RuleMatch { all: true },
+        auth: [
+            weir.config.InterceptorStep { interceptor: "a1", mode: "inline", failure: "fail_closed" },
+            weir.config.InterceptorStep { interceptor: "a2", mode: "tap", failure: "fail_open" },
+        ],
+    }
+    let chain = weir.rules.match_rules([r], "/v1/responses", "openai", "gpt-5", ["default"])
+    assert chain.auth_inline.len() == 1
+    assert chain.auth_tap.len() == 1
+}
+
+test "passthrough isolates headers by protocol, blocks Weir JWT forwarding, strips Gemini ?key=, and blocks model/URL traversal" {
+    provide { std.sys.Host } {
+        let oai_up = weir.config.UpstreamConfig { base_url: "https://api.openai.com", protocol: "openai_responses", auth_mode: "passthrough" }
+        // Anthropic x-api-key MUST NOT cross-forward to OpenAI
+        let ant_creds = weir.auth.IncomingCredentials { anthropic_api_key: "sk-ant-secret" }
+        let oai_resolved = weir.auth.resolve_upstream_auth(oai_up, ant_creds, .None, "")
+        assert oai_resolved.header_value.is_empty()
+
+        // Verified Weir JWT in Authorization MUST NOT forward to passthrough upstream
+        let jwt_creds = weir.auth.IncomingCredentials { authorization_header: "Bearer hdr.pay.sig" }
+        let jwt_blocked = weir.auth.resolve_upstream_auth(oai_up, jwt_creds, .None, "authorization")
+        assert jwt_blocked.header_value.is_empty()
+    }
+
+    // Gemini ?key= stripped while preserving alt=sse
+    assert weir.proxy.strip_query_param("key=AIzaSecret123&alt=sse", "key") == "alt=sse"
+    assert weir.proxy.strip_query_param("alt=sse&KEY=AIzaSecret123", "key") == "alt=sse"
+
+    // Model traversal rejected on URL-interpolated protocols
+    assert !weir.proxy.is_safe_model_segment("../../admin?x=1", false)
+    assert !weir.proxy.is_safe_model_segment("gemini-2.5/../../v1", false)
+    assert weir.proxy.is_safe_model_segment("anthropic.claude-3-7:0", false)
+    assert weir.proxy.is_safe_model_segment("meta-llama/Llama-3.3-70B", true)
+
+    // Plaintext http:// and metadata base_url rejected unless allow_insecure_http=true
+    let bad_cfg = weir.config.WeirConfig {}
+    bad_cfg.upstreams.insert("plain", weir.config.UpstreamConfig { base_url: "http://api.openai.com" })
+    bad_cfg.upstreams.insert("imds", weir.config.UpstreamConfig { base_url: "http://169.254.169.254", allow_insecure_http: true })
+    let errs = weir.config.validate(bad_cfg, Map.new())
+    assert errs.len() == 2
+}
+
+test "JWT verification supports EdDSA SPKI PEM/hex/base64, rejects expired/nbf/aud/iss/short keys and jwks_url" {
+    provide { std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live } {
+        let seed: [u8; 32] = [0x42u8; 32]
+        let sk = jwt.SigningKey.ed25519_from_array(seed)
+        defer sk.wipe()
+        let pk: [u8; 32] = std.crypto.ed25519_public(seed)
+
+        // Build RFC 8410 Ed25519 SPKI PEM
+        let spki: Vec<u8> = [0x30u8, 0x2au8, 0x30u8, 0x05u8, 0x06u8, 0x03u8, 0x2bu8, 0x65u8, 0x70u8, 0x03u8, 0x21u8, 0x00u8]
+        spki.push_bytes(pk)
+        let pem = "-----BEGIN PUBLIC KEY-----\n${std.enc.base64_str(spki.view_of(), .Standard)}\n-----END PUBLIC KEY-----"
+        let dec_pem = weir.auth.decode_ed25519_public_key(std.bytes.of_str(pem).view_of())
+        assert dec_pem.is_some()
+        let dec_hex = weir.auth.decode_ed25519_public_key(std.bytes.of_str(std.enc.hex_str(pk)).view_of())
+        assert dec_hex.is_some()
+
+        let now: i64 = std.time.wall_ns() / 1_000_000_000
+        let valid_payload = "{\"iss\":\"https://ed.test\",\"aud\":\"weir-gw\",\"sub\":\"ed-user\",\"groups\":[\"ops\"],\"nbf\":${now - 10},\"exp\":${now + 300}}"
+        let tok_ok = jwt.sign_raw_payload(jwt.Header.new(.EdDSA), std.bytes.of_str(valid_payload).view_of(), sk)?
+        let tok_exp = jwt.sign_raw_payload(jwt.Header.new(.EdDSA), std.bytes.of_str("{\"iss\":\"https://ed.test\",\"aud\":\"weir-gw\",\"sub\":\"ed-user\",\"exp\":${now - 120}}").view_of(), sk)?
+        let tok_nbf = jwt.sign_raw_payload(jwt.Header.new(.EdDSA), std.bytes.of_str("{\"iss\":\"https://ed.test\",\"aud\":\"weir-gw\",\"sub\":\"ed-user\",\"nbf\":${now + 600},\"exp\":${now + 900}}").view_of(), sk)?
+        let tok_aud = jwt.sign_raw_payload(jwt.Header.new(.EdDSA), std.bytes.of_str("{\"iss\":\"https://ed.test\",\"aud\":\"wrong-aud\",\"sub\":\"ed-user\",\"exp\":${now + 300}}").view_of(), sk)?
+        let tok_iss = jwt.sign_raw_payload(jwt.Header.new(.EdDSA), std.bytes.of_str("{\"iss\":\"https://other.test\",\"aud\":\"weir-gw\",\"sub\":\"ed-user\",\"exp\":${now + 300}}").view_of(), sk)?
+
+        let pk_vec: Vec<u8> = []
+        pk_vec.push_bytes(pk)
+        let loaded: Vec<weir.auth.LoadedJwtIssuer> = [weir.auth.LoadedJwtIssuer {
+            cfg: weir.config.JwtIssuerConfig {
+                issuer: "https://ed.test",
+                algorithm: "EdDSA",
+                key_ref: "env:ED_PUB",
+                audience: "weir-gw",
+            },
+            key_bytes: move pk_vec,
+        }]
+
+        let ok = weir.auth.resolve_jwt_principal_cached(tok_ok, loaded)
+        assert ok.is_some()
+        let .Some(op) = ok else { assert false; return }
+        assert op.user == "ed-user"
+        assert op.groups.contains("ops")
+
+        assert weir.auth.resolve_jwt_principal_cached(tok_exp, loaded).is_none()
+        assert weir.auth.resolve_jwt_principal_cached(tok_nbf, loaded).is_none()
+        assert weir.auth.resolve_jwt_principal_cached(tok_aud, loaded).is_none()
+        assert weir.auth.resolve_jwt_principal_cached(tok_iss, loaded).is_none()
+
+        // Short HS256 key rejected by load_jwt_issuers
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("SHORT_JWT_KEY", "too-short")
+            let short_failed: bool = try {
+                let _ = weir.auth.load_jwt_issuers([weir.config.JwtIssuerConfig {
+                    issuer: "https://short.test",
+                    algorithm: "HS256",
+                    key_ref: "env:SHORT_JWT_KEY",
+                }])?
+                false
+            } catch {
+                weir.config.ConfigError { .. } => true
+            }
+            assert short_failed
+        }
+
+        // Unsupported jwks_url rejected by validate()
+        let jwks_cfg = weir.config.WeirConfig {
+            auth: weir.config.AuthConfig {
+                jwt_issuers: [weir.config.JwtIssuerConfig {
+                    issuer: "https://idp.test",
+                    key_ref: "env:K",
+                    jwks_url: "https://idp.test/.well-known/jwks.json",
+                }],
+            },
+        }
+        jwks_cfg.upstreams.insert("openai", weir.config.UpstreamConfig { base_url: "https://api.openai.com" })
+        let errs = weir.config.validate(jwks_cfg, Map.new())
+        assert errs.len() == 1
+        assert errs[0].contains("jwks_url")
+    }
+}
+
+test "redacted Show never prints secret fields on auth and wire structs" {
+    let up_auth = weir.auth.UpstreamAuth {
+        header_name: "authorization",
+        header_value: "Bearer sk-top-secret-upstream",
+        auth_source: "managed",
+    }
+    assert !std.text.show(up_auth).contains("sk-top-secret-upstream")
+
+    let hook_out = weir.auth.AuthHookOutcome {
+        decision: "allow",
+        upstream_auth_header: "authorization",
+        upstream_auth_value: "Bearer sk-exchanged-secret",
+    }
+    assert !std.text.show(hook_out).contains("sk-exchanged-secret")
+
+    let creds = weir.auth.IncomingCredentials {
+        admission_token: "weir_secret_adm_token",
+        authorization_header: "Bearer sk-caller-key",
+    }
+    let creds_shown = std.text.show(creds)
+    assert !creds_shown.contains("weir_secret_adm_token")
+    assert !creds_shown.contains("sk-caller-key")
+
+    let hs: Map<str, str> = Map.new()
+    hs.insert("secret:cf", "cf-super-secret")
+    let hk: Map<str, str> = Map.new()
+    hk.insert("audit", "hmac-super-secret-32-bytes-long!!")
+    let wire = weir.workerd.WireInterceptor {
+        name: "h",
+        mode: "inline",
+        timeout_ms: 20,
+        failure: "fail_closed",
+        code_sha256: "a",
+        manifest_sha256: "b",
+        code: "export default {};",
+        manifest: weir.config.InterceptorManifest { name: "h" },
+        host_secrets: move hs,
+        host_keys: move hk,
+    }
+    let wire_shown = std.text.show(wire)
+    assert !wire_shown.contains("cf-super-secret")
+    assert !wire_shown.contains("hmac-super-secret")
+}
+
+test "strong key_fingerprints, salted upstream_user_hash, IPC hash stripping, and safe JSON stamping" {
+    // Reject < 32 hex char fingerprints
+    let weak_fps: Map<str, weir.config.KeyFingerprintEntry> = Map.new()
+    weak_fps.insert("a1b2c3d4e5f6", weir.config.KeyFingerprintEntry { user: "bob" })
+    let weak_cfg = weir.config.WeirConfig {
+        auth: weir.config.AuthConfig { key_fingerprints: move weak_fps },
+    }
+    weak_cfg.upstreams.insert("openai", weir.config.UpstreamConfig { base_url: "https://api.openai.com" })
+    let errs = weir.config.validate(weak_cfg, Map.new())
+    assert errs.len() == 1
+    assert errs[0].contains("32 hex")
+
+    // Salted HMAC upstream_user_hash differs from unsalted sha256 and varies by salt
+    let h1 = weir.auth.compute_upstream_user_hash("salt-aaaa-12345678", "user:alice")
+    let h2 = weir.auth.compute_upstream_user_hash("salt-bbbb-12345678", "user:alice")
+    assert h1.len() == 64
+    assert h1 != h2
+    assert h1 != weir.config.sha256_hex("user:alice")
+
+    // principal_for_ipc clears upstream_user_hash
+    let p = weir.auth.Principal { user: "alice", upstream_user_hash: h1.clone() }
+    assert weir.auth.principal_for_ipc(p).upstream_user_hash.is_empty()
+
+    // stamp_user_hash_if_enabled handles empty object "{}" and prompt containing "\"user\""
+    let stamped_empty = weir.ir.stamp_user_hash_if_enabled("{}", h1, true)
+    let parsed_empty = std.json.Value.parse(stamped_empty)?
+    let empty_u = match parsed_empty.get_view("user") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    assert empty_u == h1
+
+    let prompt_with_user = "{\"model\":\"gpt-5\",\"input\":\"explain the \\\"user\\\" role\"}"
+    let stamped_prompt = weir.ir.stamp_user_hash_if_enabled(prompt_with_user, h1, true)
+    let parsed_prompt = std.json.Value.parse(stamped_prompt)?
+    let prompt_u = match parsed_prompt.get_view("user") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    assert prompt_u == h1
+
+    // Does not overwrite an existing top-level "user" field
+    let existing_user = "{\"model\":\"gpt-5\",\"user\":\"caller-set\"}"
+    let untouched = weir.ir.stamp_user_hash_if_enabled(existing_user, h1, true)
+    let parsed_untouched = std.json.Value.parse(untouched)?
+    let existing_u = match parsed_untouched.get_view("user") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    assert existing_u == "caller-set"
+}
+
+test "resolve_wire_steps drops host crypto keys shorter than 32 bytes" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("WEIR_KEY_SHORT_KEY", "short-16-bytes!!")
+        std.sys.Env.Test.set("WEIR_KEY_GOOD_KEY", "0123456789abcdef0123456789abcdef")
+
+        let loaded: Map<str, weir.config.LoadedInterceptor> = Map.new()
+        loaded.insert("c", weir.config.LoadedInterceptor {
+            name: "c",
+            manifest: weir.config.InterceptorManifest {
+                name: "c",
+                stages: ["auth"],
+                capabilities: weir.config.Capabilities {
+                    crypto: weir.config.CryptoCap {
+                        enabled: true,
+                        keys: ["short-key", "good-key"],
+                    },
+                },
+            },
+            code: "export default {};",
+            code_sha256: "a",
+            manifest_sha256: "b",
+        })
+        let grants: Map<str, weir.config.InterceptorGrant> = Map.new()
+        grants.insert("c", weir.config.InterceptorGrant {
+            crypto_keys: ["short-key", "good-key"],
+        })
+        let step = weir.config.InterceptorStep { interceptor: "c", mode: "inline", failure: "fail_closed" }
+        let wire = weir.workerd.resolve_wire_steps([step], loaded, grants)
+        assert wire[0].host_keys.get_view("short-key").is_none()
+        assert wire[0].host_keys.get_view("good-key").is_some()
+    }
+}
+
+test "config hardening rejects Cap'n Proto injection, symlink/mismatched interceptors, and hot-reloads file secrets and budgets" {
+    // Reject Cap'n Proto quote/newline injection
+    let inj_cfg = weir.config.WeirConfig {
+        server: weir.config.ServerConfig { workerd_addr: "127.0.0.1:18787\"), evil = (" },
+        workerd: weir.config.WorkerdConfig { deny_cidrs: ["169.254.0.0/16\", \"bad"] },
+    }
+    inj_cfg.upstreams.insert("openai", weir.config.UpstreamConfig { base_url: "https://api.openai.com" })
+    let errs = weir.config.validate(inj_cfg, Map.new())
+    assert errs.len() == 2
+
+    // Reject symlink entry escape & mismatched manifest.name + detect file:* secret rotation on hot-reload
+    provide { std.sys.Host } {
+        let pid = std.sys.Process.pid()
+        let base = "/tmp/weir-sec-test-${pid}"
+        let outside = "${base}/outside.js"
+        let hooks = "${base}/interceptors"
+        let hook_dir = "${hooks}/good-hook"
+        let sec_file = "${base}/upstream.secret"
+        let cfg_file = "${base}/weir.jsonc"
+        std.sys.Fs.make_dir_all(hook_dir)?
+        defer {
+            let _ = (try std.sys.Fs.remove("${hook_dir}/index.js")).ok()
+            let _ = (try std.sys.Fs.remove("${hook_dir}/manifest.jsonc")).ok()
+            let _ = (try std.sys.Fs.remove(outside)).ok()
+            let _ = (try std.sys.Fs.remove(sec_file)).ok()
+            let _ = (try std.sys.Fs.remove(cfg_file)).ok()
+        }
+
+        // 1. Mismatched manifest.name != dir name rejected
+        std.sys.Fs.write("${hook_dir}/manifest.jsonc", std.bytes.of_str("{\"name\":\"shadow-other\",\"entry\":\"index.js\",\"stages\":[\"pre\"]}"))?
+        std.sys.Fs.write("${hook_dir}/index.js", std.bytes.of_str("export default {};"))?
+        let mismatch_rejected: bool = try {
+            let _ = weir.config.load_interceptors_dir(hooks)?
+            false
+        } catch {
+            weir.config.ConfigError { .. } => true
+            _ => false
+        }
+        assert mismatch_rejected
+
+        // 2. Symlink entry pointing outside interceptor dir rejected
+        std.sys.Fs.write("${hook_dir}/manifest.jsonc", std.bytes.of_str("{\"name\":\"good-hook\",\"entry\":\"index.js\",\"stages\":[\"pre\"]}"))?
+        std.sys.Fs.remove("${hook_dir}/index.js")?
+        std.sys.Fs.write(outside, std.bytes.of_str("export default {};"))?
+        std.sys.Fs.symlink(outside, "${hook_dir}/index.js")?
+        let symlink_rejected: bool = try {
+            let _ = weir.config.load_interceptors_dir(hooks)?
+            false
+        } catch {
+            weir.config.ConfigError { .. } => true
+            _ => false
+        }
+        assert symlink_rejected
+
+        // 3. file:* secret rotation + inline_budget_ms hot-reload detected and applied
+        std.sys.Fs.remove("${hook_dir}/index.js")?
+        std.sys.Fs.write("${hook_dir}/index.js", std.bytes.of_str("export default {};"))?
+        std.sys.Fs.write(sec_file, std.bytes.of_str("secret-v1"))?
+        let cfg_v1 = "{\"server\":{\"interceptors_dir\":\"${hooks}\",\"inline_budget_ms\":100},\"upstreams\":{\"openai\":{\"base_url\":\"https://api.openai.com\",\"auth_mode\":\"managed\",\"credential_ref\":\"file:${sec_file}\"}}}"
+        std.sys.Fs.write(cfg_file, std.bytes.of_str(cfg_v1))?
+
+        let state = weir.proxy.load_state(cfg_file)?
+        let sha1 = state.last_secrets_sha.clone()
+        assert state.config.server.inline_budget_ms == 100
+
+        // Rotate secret file on disk and bump inline_budget_ms
+        std.sys.Fs.write(sec_file, std.bytes.of_str("secret-v2"))?
+        let cfg_v2 = "{\"server\":{\"interceptors_dir\":\"${hooks}\",\"inline_budget_ms\":250},\"upstreams\":{\"openai\":{\"base_url\":\"https://api.openai.com\",\"auth_mode\":\"managed\",\"credential_ref\":\"file:${sec_file}\"}}}"
+        std.sys.Fs.write(cfg_file, std.bytes.of_str(cfg_v2))?
+
+        let m = weir.telemetry.WeirMetrics.new()?
+        defer m.close()
+        weir.proxy.try_hot_reload(mut state, m)
+        assert state.last_secrets_sha != sha1
+        assert state.config.server.inline_budget_ms == 250
+    }
+}
+
+test "metrics endpoint enforces loopback/bearer auth and bounds model label cardinality" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test } {
+            let cfg = weir.config.WeirConfig {}
+            assert weir.auth.verify_metrics_auth("", cfg, "127.0.0.1") == 200
+            assert weir.auth.verify_metrics_auth("", cfg, "0.0.0.0") == 403
+
+            std.sys.Env.Test.set("WEIR_METRICS_TOKEN", "prom-scrape-secret-token")
+            let tok_cfg = weir.config.WeirConfig {
+                telemetry: weir.config.TelemetryConfig {
+                    metrics_bearer_token_ref: "env:WEIR_METRICS_TOKEN",
+                },
+            }
+            assert weir.auth.verify_metrics_auth("", tok_cfg, "127.0.0.1") == 401
+            assert weir.auth.verify_metrics_auth("Bearer wrong-token", tok_cfg, "127.0.0.1") == 401
+            assert weir.auth.verify_metrics_auth("prom-scrape-secret-token", tok_cfg, "127.0.0.1") == 401
+            assert weir.auth.verify_metrics_auth("Bearer prom-scrape-secret-token", tok_cfg, "0.0.0.0") == 200
+        }
+    }
+
+    let rcfg = weir.config.WeirConfig {
+        model_routes: [
+            weir.config.ModelRoute { pattern: "gpt-*", upstream: "openai" },
+            weir.config.ModelRoute { pattern: "vertex/*", upstream: "vertex", strip_prefix: "vertex/" },
+        ],
+    }
+    assert weir.rules.normalize_metric_model(rcfg, "gpt-5") == "gpt-*"
+    assert weir.rules.normalize_metric_model(rcfg, "vertex/gemini-2.5") == "vertex/*"
+    assert weir.rules.normalize_metric_model(rcfg, "attacker-unique-model-999999") == "other"
+    assert weir.rules.normalize_metric_model(rcfg, "") == "unknown"
+}
+
+test "provider-prefixed routes still match narrow route auth rules" {
+    let auth_rule = weir.config.RuleConfig {
+        id: "narrow-auth",
+        match_on: weir.config.RuleMatch { routes: ["/v1/responses"] },
+        auth: [weir.config.InterceptorStep { interceptor: "corp-auth", mode: "inline", failure: "fail_closed" }],
+    }
+    let direct = weir.rules.match_rules([auth_rule.clone()], "/v1/responses", "openai", "gpt-5", ["default"])
+    assert direct.auth_inline.len() == 1
+
+    let prefixed = weir.rules.match_rules([auth_rule], "/openai/v1/responses", "openai", "gpt-5", ["default"])
+    assert prefixed.auth_inline.len() == 1
+}

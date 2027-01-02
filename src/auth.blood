@@ -11,7 +11,8 @@ pub struct Principal {
 }
 
 /// Tri-state result from an `auth` stage interceptor (LiteLLM-inspired allow/reject/abstain).
-@derive(std.Json, Eq, Show)
+/// Intentionally uses a redacted `Show` implementation so `upstream_auth_value` never leaks.
+@derive(std.Json, Eq)
 pub struct AuthHookOutcome {
     pub decision: str = "abstain" // "allow" | "reject" | "abstain"
     pub status: u16 = 403
@@ -22,7 +23,22 @@ pub struct AuthHookOutcome {
     pub upstream_auth_value: str = ""
 }
 
+impl std.Show for AuthHookOutcome {
+    fn show(x: Self, mut out: str) {
+        out.push("AuthHookOutcome(decision=")
+        out.push(x.decision)
+        out.push(", status=")
+        out.push(std.text.show(x.status))
+        out.push(", user=")
+        out.push(x.user)
+        out.push(", upstream_auth_header=")
+        out.push(x.upstream_auth_header)
+        out.push(", upstream_auth_value=[REDACTED])")
+    }
+}
+
 /// Extracted credentials from an incoming HTTP request with strict dual-header split.
+/// Redacted in `Show` so raw bearer keys and admission tokens can never be printed.
 pub struct IncomingCredentials {
     pub admission_token: str = ""      // From `x-weir-api-key` (never forwarded upstream!)
     pub authorization_header: str = "" // Raw `Authorization` header
@@ -32,15 +48,68 @@ pub struct IncomingCredentials {
     pub proxy_group: str = ""          // Only populated if trusted_proxy_headers=true
 }
 
+impl std.Show for IncomingCredentials {
+    fn show(x: Self, mut out: str) {
+        out.push("IncomingCredentials(has_admission=")
+        out.push(std.text.show(!x.admission_token.is_empty()))
+        out.push(", has_auth=")
+        out.push(std.text.show(!x.authorization_header.is_empty()))
+        out.push(", has_x_api_key=")
+        out.push(std.text.show(!x.anthropic_api_key.is_empty()))
+        out.push(", has_x_goog_key=")
+        out.push(std.text.show(!x.google_api_key.is_empty()))
+        out.push(")")
+    }
+}
+
 /// Upstream credential header to inject (or forward on passthrough).
-@derive(Eq, Show)
+/// Redacted in `Show` so `header_value` is never printed.
+@derive(Eq)
 pub struct UpstreamAuth {
     pub header_name: str = ""
     pub header_value: str = ""
     pub auth_source: str = "passthrough"
 }
 
-/// Computes a non-reversible 12-hex-char fingerprint for a credential (`sha256(token)[0..12]`).
+impl std.Show for UpstreamAuth {
+    fn show(x: Self, mut out: str) {
+        out.push("UpstreamAuth(header_name=")
+        out.push(x.header_name)
+        out.push(", header_value=[REDACTED], auth_source=")
+        out.push(x.auth_source)
+        out.push(")")
+    }
+}
+
+/// Cached, pre-validated JWT issuer key material loaded at boot and hot-reload.
+/// Redacted in `Show` so key material can never be formatted into logs.
+pub struct LoadedJwtIssuer {
+    pub cfg: weir.config.JwtIssuerConfig
+    pub key_bytes: Vec<u8> = []
+}
+
+impl std.Show for LoadedJwtIssuer {
+    fn show(x: Self, mut out: str) {
+        out.push("LoadedJwtIssuer(issuer=")
+        out.push(x.cfg.issuer)
+        out.push(", algorithm=")
+        out.push(x.cfg.algorithm)
+        out.push(", key_loaded=")
+        out.push(std.text.show(x.key_bytes.len() > 0))
+        out.push(")")
+    }
+}
+
+/// Result of baseline authentication (JWT, key_fingerprints, trusted proxy, or anonymous).
+pub struct BaselineAuthResult {
+    pub principal: Principal = Principal {}
+    pub authenticated: bool = false
+    pub jwt_verified_from: str = "" // "" | "admission" | "authorization"
+    pub reject_status: u16 = 0
+    pub reject_reason: str = ""
+}
+
+/// Computes a non-reversible 12-hex-char display fingerprint for log/audit correlation.
 pub fn fingerprint(raw_secret: str) -> str {
     if raw_secret.is_empty() {
         return ""
@@ -53,12 +122,44 @@ pub fn fingerprint(raw_secret: str) -> str {
     }
 }
 
-/// Computes a full SHA-256 hex digest suitable for `stamp_upstream_user_hash`.
-pub fn full_key_hash(raw_secret: str) -> str {
+/// Computes a full 64-hex-char digest for static `key_fingerprints` authorization matching.
+/// Uses `HMAC-SHA256(WEIR_FINGERPRINT_KEY, secret)` when `WEIR_FINGERPRINT_KEY` is set,
+/// otherwise full `SHA-256(secret)` (matched with >= 128 bits in constant time).
+pub fn key_fingerprint_digest(raw_secret: str) -> str needs { std.sys.Env } {
     if raw_secret.is_empty() {
         return ""
     }
+    let fp_key = std.sys.Env.var("WEIR_FINGERPRINT_KEY") ?? ""
+    if !fp_key.is_empty() {
+        let kb = std.bytes.of_str(fp_key)
+        let mb = std.bytes.of_str(raw_secret)
+        let mac: [u8; 32] = std.crypto.hmac_sha256(kb.view_of(), mb.view_of())
+        return std.enc.hex_str(mac)
+    }
     weir.config.sha256_hex(raw_secret)
+}
+
+/// Derives a host-salted keyed HMAC identifier suitable for `stamp_upstream_user_hash`.
+/// Never emits an unsalted hash of a caller's raw bearer or admission token.
+pub fn compute_upstream_user_hash(audit_salt: str, identity: str) -> str {
+    if audit_salt.is_empty() || identity.is_empty() {
+        return ""
+    }
+    let kb = std.bytes.of_str(audit_salt)
+    let mb = std.bytes.of_str("weir:upstream-user:v1:${identity}")
+    let mac: [u8; 32] = std.crypto.hmac_sha256(kb.view_of(), mb.view_of())
+    std.enc.hex_str(mac)
+}
+
+/// Strips `upstream_user_hash` before serializing `Principal` into untrusted IPC payloads.
+pub fn principal_for_ipc(p: Principal) -> Principal {
+    Principal {
+        user: p.user.clone(),
+        groups: p.groups.clone(),
+        key_fingerprint: p.key_fingerprint.clone(),
+        auth_source: p.auth_source.clone(),
+        upstream_user_hash: "",
+    }
 }
 
 /// Strips `"Bearer "` prefix (case-insensitive) if present.
@@ -132,39 +233,299 @@ pub fn looks_like_jwt(token: str) -> bool {
     parts.len() == 3 && !parts[0].is_empty() && !parts[1].is_empty() && !parts[2].is_empty()
 }
 
-/// Cryptographically verifies a compact JWT against configured `auth.jwt_issuers`
-/// using `jwt.verify_claims` (HS256/HS384/HS512 or EdDSA) + `exp`, `iss`, and `aud` checks.
-/// Never trusts unverified JWT payloads.
-pub fn resolve_jwt_principal(
-    token: str,
-    issuers: Vec<weir.config.JwtIssuerConfig>,
-) -> Option<Principal> needs { crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } {
-    if issuers.len() == 0 || !looks_like_jwt(token) {
+/// Returns true if any configured JWT issuer has `fail_closed == true`.
+pub fn any_fail_closed_issuer(issuers: Vec<weir.config.JwtIssuerConfig>) -> bool {
+    for iss in issuers {
+        if iss.fail_closed {
+            return true
+        }
+    }
+    false
+}
+
+/// Decodes an Ed25519 public key from raw 32 bytes, 64-char hex, standard/URL base64
+/// (raw 32 bytes or 44-byte RFC 8410 SPKI DER), or PEM (`-----BEGIN PUBLIC KEY-----`).
+pub fn decode_ed25519_public_key(raw: [u8]) -> Option<[u8; 32]> {
+    if raw.len() == 32 {
+        let arr: [u8; 32] = [0u8; 32]
+        let i: u64 = 0
+        while i < 32 {
+            arr[i] = raw[i]
+            i += 1
+        }
+        if std.crypto.ed25519_public_key_valid(arr) {
+            return .Some(arr)
+        }
+    }
+
+    let text = std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => return .None
+    }
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
         return .None
     }
 
+    // Strip PEM envelope lines if present
+    let body: str = if trimmed.contains("-----BEGIN") {
+        let acc: str = ""
+        for ln in trimmed.lines() {
+            let t = ln.trim()
+            if !t.is_empty() && !t.starts_with("-----") {
+                acc.push(t)
+            }
+        }
+        acc
+    } else {
+        trimmed.clone()
+    }
+
+    if body.is_empty() {
+        return .None
+    }
+
+    // 64-char hex raw 32-byte key
+    if body.len() == 64 && weir.config.is_hex_str(body) {
+        let decoded = std.enc.hex_decode_vec(body) catch {
+            std.Malformed { .. } => return .None
+        }
+        return extract_valid_ed25519_bytes(decoded.view_of())
+    }
+
+    // Standard base64 (PEM SPKI or raw 32B) or URL-safe base64
+    let b_bytes = std.bytes.of_str(body)
+    let std_dec: Option<Vec<u8>> = try {
+        .Some(std.enc.base64_decode_vec(b_bytes.view_of(), std.enc.Base64.Standard)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    if std_dec is .Some(vec) {
+        if extract_valid_ed25519_bytes(vec.view_of()) is .Some(arr) {
+            return .Some(arr)
+        }
+    }
+
+    // Try unpadded base64url (strip any trailing '=' padding first)
+    let unpadded = body.clone()
+    while unpadded.ends_with("=") {
+        unpadded = unpadded[0..unpadded.len() - 1].clone()
+    }
+    let u_bytes = std.bytes.of_str(unpadded)
+    let url_dec: Option<Vec<u8>> = try {
+        .Some(std.enc.base64_decode_vec(u_bytes.view_of(), std.enc.Base64.UrlNoPad)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    if url_dec is .Some(vec) {
+        return extract_valid_ed25519_bytes(vec.view_of())
+    }
+    .None
+}
+
+priv fn extract_valid_ed25519_bytes(bytes: [u8]) -> Option<[u8; 32]> {
+    // RFC 8410 Ed25519 SubjectPublicKeyInfo prefix: 302a300506032b6570032100 (12 bytes) + 32-byte key
+    let spki_prefix: [u8; 12] = [0x30u8, 0x2au8, 0x30u8, 0x05u8, 0x06u8, 0x03u8, 0x2bu8, 0x65u8, 0x70u8, 0x03u8, 0x21u8, 0x00u8]
+    let offset: u64 = if bytes.len() == 44 {
+        let i: u64 = 0
+        while i < 12 {
+            if bytes[i] != spki_prefix[i] {
+                return .None
+            }
+            i += 1
+        }
+        12
+    } else if bytes.len() == 32 {
+        0
+    } else {
+        return .None
+    }
+
+    let arr: [u8; 32] = [0u8; 32]
+    let j: u64 = 0
+    while j < 32 {
+        arr[j] = bytes[offset + j]
+        j += 1
+    }
+    if !std.crypto.ed25519_public_key_valid(arr) {
+        return .None
+    }
+    .Some(arr)
+}
+
+/// Loads, decodes, and validates all configured JWT issuer keys once (boot / hot-reload).
+/// Fails with `ConfigError` if any provisioned key is malformed or shorter than RFC 7518 minimums.
+/// Missing env vars or unmounted files leave `key_bytes` empty so offline `weir check` succeeds
+/// while runtime verification fails closed.
+pub fn load_jwt_issuers(
+    issuers: Vec<weir.config.JwtIssuerConfig>,
+) -> Vec<LoadedJwtIssuer> needs { std.sys.Env, std.sys.Fs } fails { weir.config.ConfigError } {
+    let out: Vec<LoadedJwtIssuer> = []
+    for iss in issuers {
+        let alg = jwt.Algorithm.parse(iss.algorithm) catch {
+            _ => fail weir.config.ConfigError {
+                message: "auth.jwt_issuers ('${iss.issuer}'): unsupported algorithm '${iss.algorithm}'",
+            }
+        }
+        let raw_opt: Option<Vec<u8>> = if iss.key_ref.starts_with("env:") {
+            let var_name = iss.key_ref[4..iss.key_ref.len()].clone()
+            let val = std.sys.Env.var(var_name) ?? ""
+            if val.is_empty() {
+                .None
+            } else {
+                let v: Vec<u8> = []
+                v.push_bytes(std.bytes.of_str(val).view_of())
+                .Some(move v)
+            }
+        } else if iss.key_ref.starts_with("file:") {
+            let path = iss.key_ref[5..iss.key_ref.len()].clone()
+            let exists = std.sys.Fs.exists(path) catch {
+                std.sys.IoError { .. } => false
+            }
+            if !exists {
+                .None
+            } else {
+                let content = std.sys.Fs.read(path) catch {
+                    std.sys.IoError { .. } => fail weir.config.ConfigError {
+                        message: "auth.jwt_issuers ('${iss.issuer}'): failed to read key file '${path}'",
+                    }
+                }
+                .Some(move content)
+            }
+        } else {
+            .None
+        }
+
+        match move raw_opt {
+            .None => {
+                out.push(LoadedJwtIssuer { cfg: iss.clone(), key_bytes: [] })
+            }
+            .Some(raw) => {
+                let raw_buf = move raw
+                defer std.crypto.Wipe.wipe_in_place(mut raw_buf)
+
+                if alg is jwt.Algorithm.EdDSA {
+                    let pk_opt = decode_ed25519_public_key(raw_buf.view_of())
+                    let .Some(pk_arr) = pk_opt else {
+                        fail weir.config.ConfigError {
+                            message: "auth.jwt_issuers ('${iss.issuer}'): invalid EdDSA Ed25519 public key (expected 32-byte raw, hex, base64, or PEM SPKI)",
+                        }
+                    }
+                    let vk = jwt.VerifyingKey.ed25519_from_array(pk_arr)
+                    vk.wipe()
+                    let key_vec: Vec<u8> = []
+                    let i: u64 = 0
+                    while i < 32 {
+                        key_vec.push(pk_arr[i])
+                        i += 1
+                    }
+                    out.push(LoadedJwtIssuer { cfg: iss.clone(), key_bytes: move key_vec })
+                } else {
+                    let key_vec: Vec<u8> = if iss.key_ref.starts_with("file:") {
+                        trim_ascii_ws_bytes(raw_buf.view_of())
+                    } else {
+                        let copy_v: Vec<u8> = []
+                        copy_v.push_bytes(raw_buf.view_of())
+                        copy_v
+                    }
+                    let vk = build_verifying_key(alg, key_vec.view_of()) catch {
+                        _ => {
+                            std.crypto.Wipe.wipe_in_place(mut key_vec)
+                            fail weir.config.ConfigError {
+                                message: "auth.jwt_issuers ('${iss.issuer}'): ${iss.algorithm} key does not meet RFC 7518 minimum length (HS256>=32B, HS384>=48B, HS512>=64B)",
+                            }
+                        }
+                    }
+                    vk.wipe()
+                    out.push(LoadedJwtIssuer { cfg: iss.clone(), key_bytes: move key_vec })
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn trim_ascii_ws_bytes(bytes: [u8]) -> Vec<u8> {
+    let start: u64 = 0
+    let end: u64 = bytes.len()
+    while start < end && is_ascii_ws(bytes[start]) {
+        start += 1
+    }
+    while end > start && is_ascii_ws(bytes[end - 1]) {
+        end -= 1
+    }
+    let out: Vec<u8> = []
+    if end > start {
+        out.push_bytes(bytes[start..end])
+    }
+    out
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+/// Peeks the unverified `iss` claim strictly as an issuer-selection hint before signature verification.
+priv fn peek_unverified_iss(token: str) -> str {
+    let parts = token.split(".")
+    if parts.len() != 3 || parts[1].is_empty() || parts[1].len() > 16384 {
+        return ""
+    }
+    let b64_bytes = std.bytes.of_str(parts[1])
+    let raw_bytes: Vec<u8> = std.enc.base64_decode_vec(b64_bytes.view_of(), std.enc.Base64.UrlNoPad) catch {
+        std.Malformed { .. } => return ""
+    }
+    let payload_str = std.text.from_utf8(raw_bytes) catch {
+        std.Malformed { .. } => return ""
+    }
+    let jval = std.json.Value.parse(payload_str) catch {
+        std.json.Bad { .. } => return ""
+    }
+    match jval.get_view("iss") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+}
+
+/// Cryptographically verifies a compact JWT against pre-loaded `LoadedJwtIssuer`s
+/// using `jwt.verify` (HS256/HS384/HS512 or EdDSA) + `exp`, `nbf`, `iss`, and `aud` checks.
+/// Pre-matches `alg` and `iss`, wipes every temporary `VerifyingKey` via `defer`, and
+/// reads claims exclusively from the verified `payload_json`.
+pub fn resolve_jwt_principal_cached(
+    token: str,
+    loaded_issuers: Vec<LoadedJwtIssuer>,
+) -> Option<Principal> needs { crypto.Crypto, std.sys.Clock } {
+    if loaded_issuers.len() == 0 || !looks_like_jwt(token) {
+        return .None
+    }
+
+    let unv_hdr = jwt.peek_header(token) catch {
+        _ => return .None
+    }
+    let unv_iss = peek_unverified_iss(token)
     let now_secs: i64 = std.time.wall_ns() / 1_000_000_000
 
-    for cfg in issuers {
-        if cfg.key_ref.is_empty() {
+    for li in loaded_issuers {
+        if li.key_bytes.len() == 0 {
             continue
         }
-        let key_material = resolve_credential_ref(cfg.key_ref)
-        if key_material.is_empty() {
+        if !unv_iss.is_empty() && li.cfg.issuer != unv_iss {
             continue
         }
-        let alg = jwt.Algorithm.parse(cfg.algorithm) catch {
+        let alg = jwt.Algorithm.parse(li.cfg.algorithm) catch {
             _ => continue
         }
-        let key_bytes = std.bytes.of_str(key_material)
-        let vkey = build_verifying_key(alg, key_bytes.view_of()) catch {
+        if alg != unv_hdr.alg {
+            continue
+        }
+        let vkey = build_verifying_key(alg, li.key_bytes.view_of()) catch {
             _ => continue
         }
+        defer vkey.wipe()
 
-        let aud_policy = if cfg.audience.is_empty() {
+        let aud_policy = if li.cfg.audience.is_empty() {
             jwt.Validation.AudiencePolicy.Absent
         } else {
-            jwt.Validation.AudiencePolicy.Contains(cfg.audience.clone())
+            jwt.Validation.AudiencePolicy.Contains(li.cfg.audience.clone())
         }
         let val = jwt.Validation {
             allowed_algorithms: jwt.AlgorithmSet.only(alg),
@@ -172,34 +533,25 @@ pub fn resolve_jwt_principal(
             leeway: 30,
             require_exp: true,
             require_iss: true,
-            issuer: .Some(cfg.issuer.clone()),
+            issuer: .Some(li.cfg.issuer.clone()),
             audience: move aud_policy,
         }
 
-        let verified = jwt.verify_claims(token, vkey, val) catch {
+        let verified = jwt.verify(token, vkey, val) catch {
             _ => continue
         }
 
-        // Signature, exp, iss, and aud are cryptographically verified; extract claims from payload.
-        let parts = token.split(".")
-        let b64_bytes = std.bytes.of_str(parts[1])
-        let raw_bytes: Vec<u8> = std.enc.base64_decode_vec(b64_bytes.view_of(), std.enc.Base64.UrlNoPad) catch {
-            std.Malformed { .. } => continue
-        }
-        let payload_str = std.text.from_utf8(raw_bytes) catch {
-            std.Malformed { .. } => continue
-        }
-        let jval = std.json.Value.parse(payload_str) catch {
+        let jval = std.json.Value.parse(verified.payload_json) catch {
             std.json.Bad { .. } => continue
         }
 
-        let user_key = if cfg.user_claim.is_empty() { "sub" } else { cfg.user_claim.clone() }
+        let user_key = if li.cfg.user_claim.is_empty() { "sub" } else { li.cfg.user_claim.clone() }
         let user = match jval.get_view(user_key) {
             .Some(v) => v.as_str() ?? (verified.claims.sub ?? "jwt-user")
             .None => verified.claims.sub ?? "jwt-user"
         }
         let groups: Vec<str> = []
-        let g_key = if cfg.groups_claim.is_empty() { "groups" } else { cfg.groups_claim.clone() }
+        let g_key = if li.cfg.groups_claim.is_empty() { "groups" } else { li.cfg.groups_claim.clone() }
         if jval.get_view(g_key) is .Some(gv) {
             if gv.is_array() {
                 let gn = gv.len()
@@ -221,10 +573,21 @@ pub fn resolve_jwt_principal(
             groups: move groups,
             key_fingerprint: fingerprint(token),
             auth_source: "managed",
-            upstream_user_hash: full_key_hash(token),
+            upstream_user_hash: "",
         })
     }
     .None
+}
+
+/// Convenience wrapper verifying a JWT directly from `JwtIssuerConfig` entries.
+pub fn resolve_jwt_principal(
+    token: str,
+    issuers: Vec<weir.config.JwtIssuerConfig>,
+) -> Option<Principal> needs { crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let loaded = load_jwt_issuers(issuers) catch {
+        weir.config.ConfigError { .. } => return .None
+    }
+    resolve_jwt_principal_cached(token, loaded)
 }
 
 priv fn build_verifying_key(alg: jwt.Algorithm, key_bytes: [u8]) -> jwt.VerifyingKey fails { jwt.Error } {
@@ -236,43 +599,108 @@ priv fn build_verifying_key(alg: jwt.Algorithm, key_bytes: [u8]) -> jwt.Verifyin
     }
 }
 
-/// Resolves Tier-2 (verified JWT / key_fingerprints) and Tier-3 (default_groups) principal
-/// before optional Tier-1 `auth` interceptor enrichment/override.
+/// Resolves Tier-2 (verified JWT / >=128-bit constant-time key_fingerprints / trusted proxy)
+/// and Tier-3 (anonymous default_groups) principal before optional Tier-1 `auth` hooks.
+/// Enforces fail-closed 401 when any JWT-shaped token fails verification under a `fail_closed` issuer.
 pub fn resolve_baseline_principal(
     creds: IncomingCredentials,
     cfg: weir.config.WeirConfig,
+    loaded_issuers: Vec<LoadedJwtIssuer>,
     upstream_auth_mode: str,
-) -> Principal needs { crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    audit_salt: str,
+) -> BaselineAuthResult needs { crypto.Crypto, std.sys.Clock, std.sys.Env } {
     let raw_secret = primary_credential_secret(creds)
     let fp = fingerprint(raw_secret)
-    let u_hash = full_key_hash(raw_secret)
+    let any_fc = any_fail_closed_issuer(cfg.auth.jwt_issuers)
 
-    // 1. Check cryptographically verified JWT issuers if bearer/admission token is a JWT
-    if !raw_secret.is_empty() && cfg.auth.jwt_issuers.len() > 0 {
-        if resolve_jwt_principal(raw_secret, cfg.auth.jwt_issuers) is .Some(jwt_p) {
-            return Principal {
-                user: jwt_p.user.clone(),
-                groups: jwt_p.groups.clone(),
-                key_fingerprint: fp,
-                auth_source: upstream_auth_mode.clone(),
-                upstream_user_hash: u_hash,
+    // 1. Explicitly check BOTH `admission_token` and `Authorization` Bearer for JWTs
+    //    so a dummy admission header cannot mask an Authorization JWT, and track which header verified.
+    if cfg.auth.jwt_issuers.len() > 0 {
+        if !creds.admission_token.is_empty() && looks_like_jwt(creds.admission_token) {
+            if resolve_jwt_principal_cached(creds.admission_token, loaded_issuers) is .Some(jwt_p) {
+                let u_hash = compute_upstream_user_hash(audit_salt, "user:${jwt_p.user}")
+                return BaselineAuthResult {
+                    principal: Principal {
+                        user: jwt_p.user.clone(),
+                        groups: jwt_p.groups.clone(),
+                        key_fingerprint: fingerprint(creds.admission_token),
+                        auth_source: upstream_auth_mode.clone(),
+                        upstream_user_hash: move u_hash,
+                    },
+                    authenticated: true,
+                    jwt_verified_from: "admission",
+                }
+            }
+            if any_fc {
+                return BaselineAuthResult {
+                    authenticated: false,
+                    reject_status: 401,
+                    reject_reason: "Invalid or expired JWT",
+                }
+            }
+        }
+
+        let auth_bearer = extract_bearer(creds.authorization_header)
+        if !auth_bearer.is_empty() && looks_like_jwt(auth_bearer) {
+            if resolve_jwt_principal_cached(auth_bearer, loaded_issuers) is .Some(jwt_p) {
+                let u_hash = compute_upstream_user_hash(audit_salt, "user:${jwt_p.user}")
+                return BaselineAuthResult {
+                    principal: Principal {
+                        user: jwt_p.user.clone(),
+                        groups: jwt_p.groups.clone(),
+                        key_fingerprint: fingerprint(auth_bearer),
+                        auth_source: upstream_auth_mode.clone(),
+                        upstream_user_hash: move u_hash,
+                    },
+                    authenticated: true,
+                    jwt_verified_from: "authorization",
+                }
+            }
+            if any_fc {
+                return BaselineAuthResult {
+                    authenticated: false,
+                    reject_status: 401,
+                    reject_reason: "Invalid or expired JWT",
+                }
             }
         }
     }
 
-    // 2. Check static key_fingerprints map (`sha256(key)[0..12]`)
-    if !fp.is_empty() {
-        if cfg.auth.key_fingerprints.get_view(fp) is .Some(entry) {
-            let gs: Vec<str> = []
-            for g in entry.groups {
-                gs.push(g.clone())
+    // 2. Check static key_fingerprints map using >= 128-bit constant-time comparison
+    if !raw_secret.is_empty() && cfg.auth.key_fingerprints.len() > 0 {
+        let candidate_hex = key_fingerprint_digest(raw_secret)
+        if candidate_hex.len() == 64 {
+            let matched_key: Option<str> = .None
+            let fkeys = cfg.auth.key_fingerprints.keys_view()
+            for fk in fkeys {
+                if fk.len() >= 32 && fk.len() <= 64 {
+                    let fk_lower = std.text.ascii_lower_str(fk.clone())
+                    let cand_prefix = candidate_hex[0..fk_lower.len()].clone()
+                    let cb = std.bytes.of_str(cand_prefix)
+                    let fb = std.bytes.of_str(fk_lower)
+                    if std.crypto.ct_eq(cb.view_of(), fb.view_of()) {
+                        matched_key = .Some(fk.clone())
+                    }
+                }
             }
-            return Principal {
-                user: entry.user.clone(),
-                groups: move gs,
-                key_fingerprint: fp,
-                auth_source: upstream_auth_mode.clone(),
-                upstream_user_hash: u_hash,
+            if matched_key is .Some(mk) {
+                if cfg.auth.key_fingerprints.get_view(mk) is .Some(entry) {
+                    let gs: Vec<str> = []
+                    for g in entry.groups {
+                        gs.push(g.clone())
+                    }
+                    let u_hash = compute_upstream_user_hash(audit_salt, "user:${entry.user}")
+                    return BaselineAuthResult {
+                        principal: Principal {
+                            user: entry.user.clone(),
+                            groups: move gs,
+                            key_fingerprint: fp,
+                            auth_source: upstream_auth_mode.clone(),
+                            upstream_user_hash: move u_hash,
+                        },
+                        authenticated: true,
+                    }
+                }
             }
         }
     }
@@ -288,32 +716,44 @@ pub fn resolve_baseline_principal(
             }
         }
         let u = if !creds.proxy_user.is_empty() { creds.proxy_user.clone() } else { "proxy-user" }
-        return Principal {
-            user: move u,
-            groups: move gs,
-            key_fingerprint: fp,
-            auth_source: upstream_auth_mode.clone(),
-            upstream_user_hash: u_hash,
+        let u_hash = compute_upstream_user_hash(audit_salt, "user:${u}")
+        return BaselineAuthResult {
+            principal: Principal {
+                user: move u,
+                groups: move gs,
+                key_fingerprint: fp,
+                auth_source: upstream_auth_mode.clone(),
+                upstream_user_hash: move u_hash,
+            },
+            authenticated: true,
         }
     }
 
-    // 4. Default groups fallback
+    // 4. Anonymous default_groups fallback (authenticated = false)
     let fallback_groups: Vec<str> = []
     for g in cfg.auth.default_groups {
         fallback_groups.push(g.clone())
     }
-    Principal {
-        user: "anonymous",
-        groups: move fallback_groups,
-        key_fingerprint: fp,
-        auth_source: upstream_auth_mode.clone(),
-        upstream_user_hash: u_hash,
+    let anon_hash = if raw_secret.is_empty() {
+        ""
+    } else {
+        compute_upstream_user_hash(audit_salt, "cred:${raw_secret}")
+    }
+    BaselineAuthResult {
+        principal: Principal {
+            user: "anonymous",
+            groups: move fallback_groups,
+            key_fingerprint: fp,
+            auth_source: upstream_auth_mode.clone(),
+            upstream_user_hash: move anon_hash,
+        },
+        authenticated: false,
     }
 }
 
 /// Applies a Tier-1 `auth` interceptor tri-state outcome (`allow` | `reject` | `abstain`).
 /// Returns `.Some(updated_principal)` on allow/abstain, or `.None` on explicit reject.
-pub fn apply_auth_hook(baseline: Principal, hook: AuthHookOutcome) -> Option<Principal> {
+pub fn apply_auth_hook(baseline: Principal, hook: AuthHookOutcome, audit_salt: str) -> Option<Principal> {
     if hook.decision == "reject" {
         return .None
     }
@@ -329,32 +769,63 @@ pub fn apply_auth_hook(baseline: Principal, hook: AuthHookOutcome) -> Option<Pri
         } else {
             baseline.auth_source.clone()
         }
+        let next_hash = if !hook.user.is_empty() && !audit_salt.is_empty() {
+            compute_upstream_user_hash(audit_salt, "user:${user}")
+        } else {
+            baseline.upstream_user_hash.clone()
+        }
         return .Some(Principal {
             user: move user,
             groups: move groups,
             key_fingerprint: baseline.key_fingerprint.clone(),
             auth_source: move source,
-            upstream_user_hash: baseline.upstream_user_hash.clone(),
+            upstream_user_hash: move next_hash,
         })
     }
     // "abstain" -> fall through to baseline principal
     .Some(baseline.clone())
 }
 
-/// Resolves the exact upstream authentication header while enforcing Weir's anti-leak invariant:
+priv fn is_allowed_upstream_auth_header(name: str) -> bool {
+    name == "authorization" || name == "x-api-key" || name == "x-goog-api-key"
+}
+
+priv fn has_header_injection_chars(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\r' || b == '\n' || b == 0 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Resolves the exact upstream authentication header while enforcing Weir's anti-leak invariants:
 /// - `x-weir-api-key` admission tokens are NEVER forwarded upstream.
-/// - On `managed` routes, caller's `Authorization` header is NEVER forwarded upstream.
-/// - On `exchange` routes, hook's `upstream_auth_override` takes precedence.
+/// - A token verified as a Weir JWT is NEVER forwarded onto a `passthrough` upstream.
+/// - Pass-through headers are strictly protocol-bound (no cross-provider header leaks).
+/// - `exchange` upstreams NEVER fall through to `managed` or `passthrough`.
+/// - Auth hook `upstream_auth_header` is strictly allowlisted (`authorization`, `x-api-key`, `x-goog-api-key`).
 pub fn resolve_upstream_auth(
     up: weir.config.UpstreamConfig,
     creds: IncomingCredentials,
     hook: Option<AuthHookOutcome>,
+    jwt_verified_from: str,
 ) -> UpstreamAuth needs { std.sys.Env, std.sys.Fs } {
-    // 1. Token exchange override from auth interceptor
+    // 1. Token exchange override from auth interceptor (strict header allowlist + CRLF check)
     if hook is .Some(h) {
         if h.decision == "allow" && !h.upstream_auth_value.is_empty() {
+            if has_header_injection_chars(h.upstream_auth_value) {
+                return UpstreamAuth { auth_source: "exchange" }
+            }
             let hname = if !h.upstream_auth_header.is_empty() {
-                h.upstream_auth_header.clone()
+                let norm = std.text.ascii_lower_str(h.upstream_auth_header.trim().clone())
+                if !is_allowed_upstream_auth_header(norm) {
+                    return UpstreamAuth { auth_source: "exchange" }
+                }
+                move norm
             } else if up.protocol == "anthropic_messages" {
                 "x-api-key"
             } else if up.protocol == "gemini" {
@@ -370,47 +841,60 @@ pub fn resolve_upstream_auth(
         }
     }
 
-    // 2. Pass-through mode: forward ONLY the client's upstream credential (never x-weir-api-key!)
+    // 2. Exchange mode MUST fail closed if no auth hook supplied an exchanged credential.
+    if up.auth_mode == "exchange" {
+        return UpstreamAuth { auth_source: "exchange" }
+    }
+
+    // 3. Pass-through mode: strictly protocol-bound, never forwards verified Weir JWTs.
     if up.auth_mode == "passthrough" {
-        if up.protocol == "anthropic_messages" && !creds.anthropic_api_key.is_empty() {
-            return UpstreamAuth {
-                header_name: "x-api-key",
-                header_value: creds.anthropic_api_key.clone(),
-                auth_source: "passthrough",
+        let allow_auth_hdr = !creds.authorization_header.is_empty() && jwt_verified_from != "authorization"
+        if up.protocol == "anthropic_messages" {
+            if !creds.anthropic_api_key.is_empty() {
+                return UpstreamAuth {
+                    header_name: "x-api-key",
+                    header_value: creds.anthropic_api_key.clone(),
+                    auth_source: "passthrough",
+                }
             }
-        }
-        if (up.protocol == "gemini" || up.protocol == "vertex_model_garden") && !creds.google_api_key.is_empty() {
-            return UpstreamAuth {
-                header_name: "x-goog-api-key",
-                header_value: creds.google_api_key.clone(),
-                auth_source: "passthrough",
+            if allow_auth_hdr {
+                return UpstreamAuth {
+                    header_name: "authorization",
+                    header_value: creds.authorization_header.clone(),
+                    auth_source: "passthrough",
+                }
             }
+            return UpstreamAuth { auth_source: "passthrough" }
         }
-        if !creds.authorization_header.is_empty() {
+        if up.protocol == "gemini" || up.protocol == "vertex_model_garden" {
+            if !creds.google_api_key.is_empty() {
+                return UpstreamAuth {
+                    header_name: "x-goog-api-key",
+                    header_value: creds.google_api_key.clone(),
+                    auth_source: "passthrough",
+                }
+            }
+            if allow_auth_hdr {
+                return UpstreamAuth {
+                    header_name: "authorization",
+                    header_value: creds.authorization_header.clone(),
+                    auth_source: "passthrough",
+                }
+            }
+            return UpstreamAuth { auth_source: "passthrough" }
+        }
+        // OpenAI / Bedrock / OpenCode: Authorization header only (never cross-forward x-api-key or x-goog-api-key)
+        if allow_auth_hdr {
             return UpstreamAuth {
                 header_name: "authorization",
                 header_value: creds.authorization_header.clone(),
                 auth_source: "passthrough",
             }
         }
-        if !creds.anthropic_api_key.is_empty() {
-            return UpstreamAuth {
-                header_name: "x-api-key",
-                header_value: creds.anthropic_api_key.clone(),
-                auth_source: "passthrough",
-            }
-        }
-        if !creds.google_api_key.is_empty() {
-            return UpstreamAuth {
-                header_name: "x-goog-api-key",
-                header_value: creds.google_api_key.clone(),
-                auth_source: "passthrough",
-            }
-        }
         return UpstreamAuth { auth_source: "passthrough" }
     }
 
-    // 3. Managed mode: resolve secret from env:/file: indirection (never forward caller's token!)
+    // 4. Managed mode: resolve secret from env:/file: indirection (never forward caller's token!)
     let secret = resolve_credential_ref(up.credential_ref)
     if secret.is_empty() {
         return UpstreamAuth { auth_source: "managed" }
@@ -434,6 +918,46 @@ pub fn resolve_upstream_auth(
         header_value: "Bearer ${secret}",
         auth_source: "managed",
     }
+}
+
+/// Returns true if `host` refers to local loopback.
+pub fn is_loopback_host(host: str) -> bool {
+    let h = std.text.ascii_lower_str(host.trim().clone())
+    h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]"
+}
+
+/// Authorizes `GET /metrics`:
+/// - If `telemetry.metrics_bearer_token_ref` is set, requires constant-time matching Bearer token (401/503).
+/// - Otherwise allows loopback listeners or explicit `telemetry.metrics_public=true`, and rejects non-loopback (403).
+pub fn verify_metrics_auth(
+    auth_header: str,
+    cfg: weir.config.WeirConfig,
+    listen_host: str,
+) -> u16 needs { std.sys.Env, std.sys.Fs } {
+    if !cfg.telemetry.metrics_bearer_token_ref.is_empty() {
+        let expected = resolve_credential_ref(cfg.telemetry.metrics_bearer_token_ref)
+        if expected.is_empty() {
+            return 503
+        }
+        let trimmed = auth_header.trim()
+        if trimmed.len() < 7 || std.text.ascii_lower_str(trimmed[0..7].clone()) != "bearer " {
+            return 401
+        }
+        let provided = trimmed[7..trimmed.len()].trim().clone()
+        if provided.is_empty() || provided.len() != expected.len() {
+            return 401
+        }
+        let pb = std.bytes.of_str(provided)
+        let eb = std.bytes.of_str(expected)
+        if std.crypto.ct_eq(pb.view_of(), eb.view_of()) {
+            return 200
+        }
+        return 401
+    }
+    if cfg.telemetry.metrics_public || is_loopback_host(listen_host) {
+        return 200
+    }
+    403
 }
 
 /// Resolves `env:VAR` or `file:/path` secret references out-of-band.

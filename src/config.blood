@@ -35,16 +35,18 @@ pub struct TelemetryConfig {
     pub service_name: str = "weir"
     pub otlp_endpoint: str = ""
     pub record_payload_hashes: bool = true
+    pub metrics_bearer_token_ref: str = ""
+    pub metrics_public: bool = false
 }
 
-/// Tier-2 static pass-through principal mapped from `sha256(key)[0..12]`.
+/// Tier-2 static pass-through principal mapped from a >= 128-bit hex key fingerprint.
 @derive(std.Json, Eq, Show)
 pub struct KeyFingerprintEntry {
     pub user: str
     pub groups: Vec<str> = []
 }
 
-/// Minimal stateless OIDC / JWKS / SPIFFE issuer configuration.
+/// Minimal stateless OIDC / JWT issuer configuration.
 @derive(std.Json, Eq, Show)
 pub struct JwtIssuerConfig {
     pub issuer: str
@@ -75,6 +77,8 @@ pub struct UpstreamConfig {
     pub credential_ref: str = ""
     pub r#region: str = ""
     pub stamp_upstream_user_hash: bool = false
+    pub allow_anonymous: bool = false
+    pub allow_insecure_http: bool = false
 }
 
 /// Hot-reloadable model-to-upstream route.
@@ -119,6 +123,13 @@ pub struct RuleConfig {
     pub post: Vec<InterceptorStep> = []
 }
 
+/// Ops-controlled grant list scoping which host secrets and crypto keys an interceptor may use.
+@derive(std.Json, Eq, Show)
+pub struct InterceptorGrant {
+    pub secrets: Vec<str> = []
+    pub crypto_keys: Vec<str> = []
+}
+
 /// Top-level `weir.jsonc` configuration.
 @derive(std.Json, Eq, Show)
 pub struct WeirConfig {
@@ -129,6 +140,7 @@ pub struct WeirConfig {
     pub upstreams: Map<str, UpstreamConfig> = Map.new()
     pub model_routes: Vec<ModelRoute> = []
     pub rules: Vec<RuleConfig> = []
+    pub interceptor_grants: Map<str, InterceptorGrant> = Map.new()
 }
 
 /// Per-interceptor capability manifest (`interceptors/<name>/manifest.jsonc`).
@@ -139,10 +151,17 @@ pub struct TelemetryCap {
     pub max_custom_metrics: u64 = 4
 }
 
+@derive(Copy, std.Json, Eq, Show)
+pub struct AuthCap {
+    pub read_admission_token: bool = false
+    pub read_upstream_authorization: bool = false
+}
+
 @derive(std.Json, Eq, Show)
 pub struct HttpCap {
     pub enabled: bool = false
     pub allow_inline: bool = false
+    pub allow_http: bool = false
     pub allowed_methods: Vec<str> = []
     pub allowed_hosts: Vec<str> = []
     pub max_requests: u64 = 2
@@ -160,6 +179,7 @@ pub struct CryptoCap {
 @derive(std.Json, Eq, Show)
 pub struct Capabilities {
     pub telemetry: TelemetryCap = TelemetryCap {}
+    pub auth: AuthCap = AuthCap {}
     pub mutate: bool = false
     pub http: HttpCap = HttpCap {}
     pub crypto: CryptoCap = CryptoCap {}
@@ -221,19 +241,80 @@ pub fn validate(cfg: WeirConfig, manifests: Map<str, InterceptorManifest>) -> Ve
     if cfg.server.max_body_mb == 0 || cfg.server.max_body_mb > 512 {
         errors.push("server.max_body_mb (${cfg.server.max_body_mb}) must be between 1 and 512 MiB")
     }
+    if !cfg.server.workerd_socket.is_empty() {
+        errors.push("server.workerd_socket is not supported yet; use server.workerd_addr with authenticated loopback IPC")
+    }
+    if !is_safe_capnp_literal(cfg.server.workerd_addr) || has_control_or_space(cfg.server.workerd_addr) || cfg.server.workerd_addr.contains("/") || cfg.server.workerd_addr.contains("@") || cfg.server.workerd_addr.contains("?") || cfg.server.workerd_addr.contains("#") {
+        errors.push("server.workerd_addr must be a plain host:port without path, userinfo, or control characters")
+    } else {
+        let addr_ok = try {
+            let _ = parse_host_port(cfg.server.workerd_addr)?
+            true
+        } catch {
+            ConfigError { .. } => false
+        }
+        if !addr_ok {
+            errors.push("server.workerd_addr must be a valid host:port")
+        }
+    }
+    if !is_safe_capnp_literal(cfg.workerd.dispatcher_path) {
+        errors.push("workerd.dispatcher_path contains forbidden control or quote characters")
+    }
     if cfg.workerd.isolate_memory_mb > 3584 {
         errors.push("workerd.isolate_memory_mb (${cfg.workerd.isolate_memory_mb}) exceeds workerd maximum of 3584 MiB")
     }
+    for cidr in cfg.workerd.deny_cidrs {
+        if !is_valid_cidr_chars(cidr) {
+            errors.push("workerd.deny_cidrs contains invalid CIDR '${cidr}'")
+        }
+    }
+    if !cfg.telemetry.metrics_bearer_token_ref.is_empty() && !is_valid_cred_ref(cfg.telemetry.metrics_bearer_token_ref) {
+        errors.push("telemetry.metrics_bearer_token_ref must start with 'env:' or 'file:'")
+    }
 
-    // Validate manifests themselves
+    // Validate key_fingerprints entries require >= 32 hex chars (128+ bits)
+    let fkeys = cfg.auth.key_fingerprints.keys_view()
+    for fk in fkeys {
+        if fk.len() < 32 || !is_hex_str(fk) {
+            errors.push("auth.key_fingerprints: fingerprint '${fk}' must be at least 32 hex characters (128+ bits)")
+        }
+    }
+
+    // Validate manifests and ops-side interceptor_grants
     let mk = manifests.keys_view()
     for mname in mk {
         if manifests.get_view(mname) is .Some(m) {
-            if m.entry.is_empty() || m.entry.starts_with("/") || m.entry.contains("..") {
+            if m.entry.is_empty() || m.entry.starts_with("/") || m.entry.contains("..") || m.entry.contains("\\") {
                 errors.push("interceptor '${mname}': manifest.entry '${m.entry}' must be a relative path inside the interceptor directory")
             }
             if m.capabilities.http.enabled && m.capabilities.http.allowed_hosts.len() == 0 {
                 errors.push("interceptor '${mname}': capabilities.http.enabled=true requires non-empty allowed_hosts")
+            }
+            let grant_opt = cfg.interceptor_grants.get_view(mname)
+            let ckeys = m.capabilities.http.credentials.keys_view()
+            for host in ckeys {
+                if m.capabilities.http.credentials.get_view(host) is .Some(cred_ref) {
+                    if !cred_ref.starts_with("secret:") || cred_ref.len() <= 7 {
+                        errors.push("interceptor '${mname}': http.credentials '${cred_ref}' must use 'secret:<name>' (env:/file: are forbidden in manifests)")
+                    } else {
+                        let granted = match grant_opt {
+                            .Some(g) => g.secrets.contains(cred_ref)
+                            .None => false
+                        }
+                        if !granted {
+                            errors.push("interceptor '${mname}': http secret '${cred_ref}' is not granted in weir.jsonc interceptor_grants")
+                        }
+                    }
+                }
+            }
+            for kref in m.capabilities.crypto.keys {
+                let granted = match grant_opt {
+                    .Some(g) => g.crypto_keys.contains(kref)
+                    .None => false
+                }
+                if !granted {
+                    errors.push("interceptor '${mname}': crypto key '${kref}' is not granted in weir.jsonc interceptor_grants")
+                }
             }
         }
     }
@@ -243,8 +324,11 @@ pub fn validate(cfg: WeirConfig, manifests: Map<str, InterceptorManifest>) -> Ve
         if iss.issuer.is_empty() {
             errors.push("auth.jwt_issuers: issuer URL must not be empty")
         }
-        if iss.key_ref.is_empty() {
-            errors.push("auth.jwt_issuers ('${iss.issuer}'): key_ref must be set (e.g. env:WEIR_JWT_KEY or file:/path)")
+        if !iss.jwks_url.is_empty() {
+            errors.push("auth.jwt_issuers ('${iss.issuer}'): jwks_url is not supported yet; configure key_ref")
+        }
+        if iss.key_ref.is_empty() || !is_valid_cred_ref(iss.key_ref) {
+            errors.push("auth.jwt_issuers ('${iss.issuer}'): key_ref must start with 'env:' or 'file:'")
         }
         if iss.algorithm != "HS256"
             && iss.algorithm != "HS384"
@@ -277,6 +361,24 @@ pub fn validate(cfg: WeirConfig, manifests: Map<str, InterceptorManifest>) -> Ve
                 && up.protocol != "opencode" {
                 errors.push("upstream '${name}': unsupported protocol '${up.protocol}'")
             }
+            if up.base_url.is_empty() || has_control_or_space(up.base_url) {
+                errors.push("upstream '${name}': base_url must be a non-empty URL without whitespace or control characters")
+            } else {
+                let lower_url = std.text.ascii_lower_str(up.base_url)
+                if lower_url.starts_with("http://") {
+                    if !up.allow_insecure_http {
+                        errors.push("upstream '${name}': http:// base_url requires allow_insecure_http=true")
+                    }
+                } else if !lower_url.starts_with("https://") {
+                    errors.push("upstream '${name}': base_url must use https:// (or http:// with allow_insecure_http=true)")
+                }
+                if lower_url.contains("169.254.") || lower_url.contains("[fe80:") || lower_url.contains("metadata.google.internal") || lower_url.contains("fd00:ec2::254") {
+                    errors.push("upstream '${name}': base_url points to a blocked link-local or metadata address")
+                }
+            }
+            if up.auth_mode == "managed" && !up.credential_ref.is_empty() && !is_valid_cred_ref(up.credential_ref) {
+                errors.push("upstream '${name}': credential_ref must start with 'env:' or 'file:'")
+            }
         }
     }
 
@@ -288,6 +390,71 @@ pub fn validate(cfg: WeirConfig, manifests: Map<str, InterceptorManifest>) -> Ve
     }
 
     errors
+}
+
+priv fn is_valid_cred_ref(r: str) -> bool {
+    (r.starts_with("env:") && r.len() > 4) || (r.starts_with("file:") && r.len() > 5)
+}
+
+priv fn is_safe_capnp_literal(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '\\' || b == '\r' || b == '\n' || b == 0 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_valid_cidr_chars(s: str) -> bool {
+    if s.is_empty() || !s.contains("/") {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9')
+            || (b >= 'a' && b <= 'f')
+            || (b >= 'A' && b <= 'F')
+            || b == '.'
+            || b == ':'
+            || b == '/'
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn has_control_or_space(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b <= 32 || b == 127 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn is_hex_str(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
 }
 
 priv fn validate_steps(
@@ -330,7 +497,40 @@ pub fn sha256_hex(s: str) -> str {
     std.enc.hex_str(digest)
 }
 
-/// Loads all interceptors from `dir` (each subdirectory `<name>/manifest.jsonc` + entry JS).
+/// Computes a combined fingerprint across all `file:*` secret paths referenced by `cfg`
+/// so hot-reload detects rotated secret files on disk.
+pub fn secrets_fingerprint(cfg: WeirConfig) -> str needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    for iss in cfg.auth.jwt_issuers {
+        if iss.key_ref.starts_with("file:") {
+            paths.push(iss.key_ref[5..iss.key_ref.len()].clone())
+        }
+    }
+    let uk = cfg.upstreams.keys_view()
+    for name in uk {
+        if cfg.upstreams.get_view(name) is .Some(up) {
+            if up.credential_ref.starts_with("file:") {
+                paths.push(up.credential_ref[5..up.credential_ref.len()].clone())
+            }
+        }
+    }
+    if cfg.telemetry.metrics_bearer_token_ref.starts_with("file:") {
+        paths.push(cfg.telemetry.metrics_bearer_token_ref[5..cfg.telemetry.metrics_bearer_token_ref.len()].clone())
+    }
+    paths.sort()
+    let buf: str = ""
+    for p in paths {
+        let raw = std.sys.Fs.read(p) catch {
+            std.sys.IoError { .. } => []
+        }
+        let dig: [u8; 32] = std.crypto.sha256(raw.view_of())
+        buf.push("${p}:${std.enc.hex_str(dig)};")
+    }
+    sha256_hex(buf)
+}
+
+/// Loads all interceptors from `dir` (each subdirectory `<name>/manifest.jsonc` + entry JS),
+/// enforcing `manifest.name == dir_name`, no duplicate names, and symlink containment.
 pub fn load_interceptors_dir(dir: str) -> Map<str, LoadedInterceptor> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, ConfigError } {
     let out: Map<str, LoadedInterceptor> = Map.new()
     if !std.sys.Fs.exists(dir)? {
@@ -338,20 +538,46 @@ pub fn load_interceptors_dir(dir: str) -> Map<str, LoadedInterceptor> needs { st
     }
     let entries = std.sys.Fs.list(dir)?
     for entry in entries {
+        if entry.kind == std.sys.FileKind.Symlink {
+            fail ConfigError { message: "interceptor directory '${entry.name}' must not be a symlink" }
+        }
         if entry.kind == std.sys.FileKind.Dir {
             let sub = std.path.join(dir, entry.name)
+            let sub_st = std.sys.Fs.lstat(sub)?
+            if sub_st.kind is .Symlink {
+                fail ConfigError { message: "interceptor directory '${entry.name}' must not be a symlink" }
+            }
             let manifest_path = std.path.join(sub, "manifest.jsonc")
             if std.sys.Fs.exists(manifest_path)? {
+                let m_st = std.sys.Fs.lstat(manifest_path)?
+                if m_st.kind is .Symlink {
+                    fail ConfigError { message: "interceptor '${entry.name}': manifest.jsonc must not be a symlink" }
+                }
                 let m_text = std.sys.Fs.read_text(manifest_path)?
                 let manifest = parse_manifest(m_text)?
-                if manifest.entry.is_empty() || manifest.entry.starts_with("/") || manifest.entry.contains("..") {
+                if manifest.name != entry.name {
+                    fail ConfigError { message: "interceptor '${entry.name}': manifest.name '${manifest.name}' must match directory name" }
+                }
+                if out.contains(manifest.name) {
+                    fail ConfigError { message: "duplicate interceptor name '${manifest.name}'" }
+                }
+                if manifest.entry.is_empty() || manifest.entry.starts_with("/") || manifest.entry.contains("..") || manifest.entry.contains("\\") {
                     fail ConfigError { message: "interceptor '${manifest.name}': invalid manifest.entry '${manifest.entry}'" }
                 }
                 let entry_path = std.path.join(sub, manifest.entry)
                 if !std.sys.Fs.exists(entry_path)? {
                     fail ConfigError { message: "interceptor '${manifest.name}': missing entry file '${entry_path}'" }
                 }
-                let code = std.sys.Fs.read_text(entry_path)?
+                let e_st = std.sys.Fs.lstat(entry_path)?
+                if e_st.kind is .Symlink || !(e_st.kind is .File) {
+                    fail ConfigError { message: "interceptor '${manifest.name}': entry file '${manifest.entry}' must be a regular file (symlinks forbidden)" }
+                }
+                let resolved_sub = std.sys.Fs.resolve(sub)?
+                let resolved_entry = std.sys.Fs.resolve(entry_path)?
+                if !resolved_entry.starts_with("${resolved_sub}/") {
+                    fail ConfigError { message: "interceptor '${manifest.name}': entry path escapes interceptor directory" }
+                }
+                let code = std.sys.Fs.read_text(resolved_entry)?
                 let loaded = LoadedInterceptor {
                     name: manifest.name.clone(),
                     manifest: move manifest,
