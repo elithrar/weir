@@ -1,0 +1,81 @@
+---
+import DocsLayout from "../../layouts/DocsLayout.astro";
+import CodeBlock from "../../components/CodeBlock.astro";
+
+const usageSnippet = `// weir.jsonc
+{
+  "$schema": "https://weir.questionable.services/schemas/weir.schema.json",
+  "upstreams": {
+    "openai": {
+      "base_url": "https://api.openai.com",
+      "protocol": "openai_responses",
+      "auth_mode": "passthrough"
+    }
+  }
+}
+
+// interceptors/pii-redactor/manifest.jsonc
+{
+  "$schema": "https://weir.questionable.services/schemas/manifest.schema.json",
+  "name": "pii-redactor",
+  "stages": ["pre", "post"],
+  "capabilities": { "mutate": true, "http": { "enabled": false } }
+}`;
+---
+
+<DocsLayout
+  title="weir — configuration schemas"
+  description="JSON Schema Draft 2020-12 definitions for weir.jsonc and interceptor manifest.jsonc files."
+>
+  <header class="osc-hero">
+    <p class="osc-kicker">json schema draft 2020-12</p>
+    <h1>Configuration Schemas</h1>
+    <p class="osc-lead">
+      Weir publishes JSON Schemas for both gateway configs and interceptor manifests so editors
+      and coding agents can validate every field offline.
+    </p>
+    <p class="osc-lead">
+      <a href="/">← Back to Weir docs</a>
+    </p>
+  </header>
+
+  <section class="osc-section" id="schema-files">
+    <div class="osc-section-head">
+      <h2>Published Schemas</h2>
+    </div>
+    <p>Fetch either schema directly over HTTPS or point <code>$schema</code> at its URL.</p>
+
+    <div class="osc-table-wrap" tabindex="0">
+      <table class="isolate">
+        <thead>
+          <tr>
+            <th>Config File</th>
+            <th>Published URL</th>
+            <th>Covers</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>weir.jsonc</code></td>
+            <td><a href="/schemas/weir.schema.json"><code>https://weir.questionable.services/schemas/weir.schema.json</code></a></td>
+            <td>Server, workerd, telemetry, auth, upstreams, model routes, and rules.</td>
+          </tr>
+          <tr>
+            <td><code>manifest.jsonc</code></td>
+            <td><a href="/schemas/manifest.schema.json"><code>https://weir.questionable.services/schemas/manifest.schema.json</code></a></td>
+            <td>Per-interceptor stages, default-deny capabilities, egress rules, and limits.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="osc-section" id="schema-usage">
+    <div class="osc-section-head">
+      <h2>Using <code>$schema</code> in JSONC</h2>
+    </div>
+    <p>Weir ignores the top-level <code>$schema</code> key during <code>weir check</code> and hot-reloads.</p>
+
+    <CodeBlock name="schema-usage.jsonc" lang="jsonc" code={usageSnippet} lineNumbers={false} />
+  </section>
+</DocsLayout>

@@ -11,7 +11,10 @@ const {
   description = "A self-hosted LLM gateway in Blood with isolated workerd dynamic interceptors, pass-through auth, and built-in OTel latency visibility.",
 } = Astro.props;
 
-const canonicalUrl = "https://weir.questionable.services/";
+const pathname = Astro.url.pathname;
+const isHome = pathname === "/" || pathname === "/index.html";
+const hashPrefix = isHome ? "" : "/";
+const canonicalUrl = `https://weir.questionable.services${pathname}`;
 const ogImage = "https://weir.questionable.services/og.png";
 ---
 
@@ -53,10 +56,10 @@ const ogImage = "https://weir.questionable.services/og.png";
     <header class="osc-topbar">
       <div class="osc-topbar-inner">
         <nav class="osc-top-links" aria-label="Sections">
-          <a href="#flow">Flow</a>
-          <a href="#dynamic-code">Interceptors</a>
-          <a href="#config">Config</a>
-          <a href="#clients">Clients</a>
+          <a href={`${hashPrefix}#quick-start`}>Start</a>
+          <a href={`${hashPrefix}#dynamic-code`}>Interceptors</a>
+          <a href={`${hashPrefix}#config`}>Config</a>
+          <a href={`${hashPrefix}#clients`}>Clients</a>
         </nav>
         <a href="/" class="osc-logo-link" aria-label="weir home">
           <img src="/weir-logo.svg" alt="weir" class="osc-logo-img" width="56" height="28" />
@@ -125,7 +128,7 @@ const ogImage = "https://weir.questionable.services/og.png";
           aria-autocomplete="list"
           aria-expanded="true"
           aria-controls="osc-palette-list"
-          placeholder="Search headings, examples, and clients..."
+          placeholder="Search headings & examples..."
           autocomplete="off"
           spellcheck="false"
         />
@@ -249,7 +252,9 @@ const ogImage = "https://weir.questionable.services/og.png";
               const sec = heading.closest("section");
               const target = isSection && sec ? sec : heading;
               const id = target.id || heading.id || "";
-              const parentLabel = isSection ? "" : shortSectionTitle(heading);
+              const parentLabel = isSection
+                ? ""
+                : shortSectionTitle(heading).replace(/^\d+\.\s*/, "").replace(/\s*\([^)]*\)\s*$/, "");
               const keywordTerms = [];
               if (isSection && sec) {
                 sec.querySelectorAll("ul.osc-list li > strong").forEach((b) => {
@@ -555,7 +560,7 @@ const ogImage = "https://weir.questionable.services/og.png";
           const openPalette = (triggerEl) => {
             if (aboutDialog?.open) aboutDialog.close();
             if (paletteDialog.open) {
-              paletteInput.focus();
+              paletteInput.focus({ preventScroll: true });
               paletteInput.select();
               return;
             }
@@ -565,7 +570,7 @@ const ogImage = "https://weir.questionable.services/og.png";
             render();
             if (typeof paletteDialog.showModal === "function") {
               paletteDialog.showModal();
-              paletteInput.focus();
+              paletteInput.focus({ preventScroll: true });
             }
           };
 

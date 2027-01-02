@@ -80,7 +80,9 @@
     overflow-wrap: anywhere;
     @media (max-width: 639px) {
       &:not([data-swipe-direction]) {
-        max-inline-size: calc(100vw - 1.5rem);
+        max-inline-size: calc(
+          100vw - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) - 1.5rem
+        );
       }
     }
     /* LayerDialog wraps its drawer content in a LayerCard. Keep a single frame. */
@@ -91,7 +93,9 @@
       outline: none;
     }
     &:has([role="listbox"]) {
-      inline-size: calc(100vw - 1.5rem);
+      inline-size: calc(
+        100vw - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) - 1.5rem
+      );
       & .overflow-y-auto:has(> [role="listbox"]),
       & [role="listbox"] {
         padding: 0;
@@ -159,7 +163,7 @@
       font-weight: 400;
       text-transform: uppercase;
       letter-spacing: 0.025em;
-      font-size: var(--osc-label);
+      font-size: var(--osc-field-font, var(--osc-label));
     }
     & .grid-cols-7 {
       column-gap: 0;

@@ -1,0 +1,205 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://weir.questionable.services/schemas/manifest.schema.json",
+  "title": "Weir Interceptor Capability Manifest (manifest.jsonc)",
+  "description": "Per-interceptor capability manifest stored at interceptors/<name>/manifest.jsonc. All capabilities are default-deny and enforced outside the V8 isolate.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["name"],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional JSON Schema URI for editor and agent validation."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Unique interceptor name referenced by rules in weir.jsonc."
+    },
+    "entry": {
+      "type": "string",
+      "default": "index.js",
+      "minLength": 1,
+      "pattern": "^(?!/)(?!.*\\.\\.).+$",
+      "description": "Relative path to the interceptor entry module inside its directory (no leading '/' or '..')."
+    },
+    "stages": {
+      "type": "array",
+      "default": [],
+      "uniqueItems": true,
+      "description": "Lifecycle stages this interceptor is permitted to run in.",
+      "items": {
+        "type": "string",
+        "enum": ["auth", "pre", "post"]
+      }
+    },
+    "capabilities": {
+      "$ref": "#/$defs/Capabilities"
+    },
+    "limits": {
+      "$ref": "#/$defs/ManifestLimits"
+    }
+  },
+  "$defs": {
+    "TelemetryCap": {
+      "type": "object",
+      "description": "Scoped host telemetry stub (no network access).",
+      "additionalProperties": false,
+      "properties": {
+        "logs": {
+          "type": "boolean",
+          "default": true,
+          "description": "Allow structured log emission via ctx.telemetry.log()."
+        },
+        "otel": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow custom metric emission via ctx.telemetry.metric()."
+        },
+        "max_custom_metrics": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 4,
+          "description": "Maximum distinct custom metrics this interceptor may emit per request."
+        }
+      }
+    },
+    "HttpCap": {
+      "type": "object",
+      "description": "Host-enforced EgressProxy HTTP capability. When enabled is false, workerd sets globalOutbound to null.",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable outbound HTTP requests via EgressProxy."
+        },
+        "allow_inline": {
+          "type": "boolean",
+          "default": false,
+          "description": "Permit this HTTP-enabled interceptor to run in inline stages. Keep false for tap-only exporters and classifiers."
+        },
+        "allowed_methods": {
+          "type": "array",
+          "default": [],
+          "description": "HTTP methods permitted by EgressProxy.",
+          "items": {
+            "type": "string",
+            "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"]
+          }
+        },
+        "allowed_hosts": {
+          "type": "array",
+          "default": [],
+          "description": "Exact hostnames or host:port targets allowed by EgressProxy. Required and non-empty when http.enabled is true.",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "max_requests": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 2,
+          "description": "Maximum outbound HTTP requests allowed per invocation."
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1000,
+          "description": "Per-request outbound HTTP timeout in milliseconds."
+        },
+        "credentials": {
+          "type": "object",
+          "default": {},
+          "description": "Host-injected Authorization secret references keyed by allowed hostname (e.g. secret:cf_workers_ai_token).",
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "enabled": { "const": true }
+        },
+        "required": ["enabled"]
+      },
+      "then": {
+        "required": ["allowed_hosts"],
+        "properties": {
+          "allowed_hosts": {
+            "minItems": 1
+          }
+        }
+      }
+    },
+    "CryptoCap": {
+      "type": "object",
+      "description": "Cryptographic capabilities split between keyless WebCrypto and host-side keyed HMAC/tokenization (env.CRYPTO).",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable crypto capabilities for this interceptor."
+        },
+        "webcrypto_keyless": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow keyless WebCrypto operations (e.g. SHA-256) inside the V8 isolate."
+        },
+        "keys": {
+          "type": "array",
+          "default": [],
+          "description": "Named host-side HMAC/tokenization keys exposed via env.CRYPTO (raw key material never enters V8).",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "Capabilities": {
+      "type": "object",
+      "description": "Default-deny capability set enforced outside the isolate by Weir's dispatcher.",
+      "additionalProperties": false,
+      "properties": {
+        "telemetry": {
+          "$ref": "#/$defs/TelemetryCap"
+        },
+        "mutate": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow request/response mutations and aborts. When false, mutations are dropped."
+        },
+        "http": {
+          "$ref": "#/$defs/HttpCap"
+        },
+        "crypto": {
+          "$ref": "#/$defs/CryptoCap"
+        }
+      }
+    },
+    "ManifestLimits": {
+      "type": "object",
+      "description": "Resource caps and warning thresholds for this interceptor isolate.",
+      "additionalProperties": false,
+      "properties": {
+        "max_memory_mb": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3584,
+          "default": 32,
+          "description": "Maximum memory allowance in MiB for this interceptor."
+        },
+        "cpu_warn_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 10,
+          "description": "CPU time threshold in milliseconds that triggers a telemetry warning."
+        }
+      }
+    }
+  }
+}

@@ -214,7 +214,7 @@ export default {
       return ctx.deny(401, "Admission token revoked");
     }
 
-    // Secret HMAC key stays in Blood/host CryptoBinding — never enters the V8 isolate
+    // Secret HMAC key stays in Weir's host CryptoBinding — never enters the V8 isolate
     const auditId = await ctx.crypto.tokenize("audit-hmac-v1", req.key_fingerprint || req.admission_token);
     await ctx.telemetry.log("info", "auth exchanged", { audit_id: auditId, upstream: req.upstream });
 
@@ -322,6 +322,31 @@ amp config model-providers add-router custom-url --workspace \\
 # Or verify via OIDC Workload Identity Federation with Weir's JWT issuer check:
 # amp config model-providers add-router custom-url --workspace \\
 #   --base-url https://weir.internal.example/v1 --workload-identity`;
+
+const quickStartSnippet = `# Clone and build Weir (pass --dev for faster debug builds)
+git clone https://github.com/elithrar/weir.git && cd weir
+blood build -o bin/weir
+
+# Validate and run the included inline PII redaction example
+./bin/weir check --config examples/02-inline-pii-redaction/weir.jsonc
+./bin/weir serve --config examples/02-inline-pii-redaction/weir.jsonc
+
+# Point a client at Weir (your existing API key passes straight through)
+OPENAI_BASE_URL=http://127.0.0.1:8787/v1 codex`;
+
+const contributingBuildSnippet = `# Typecheck, run Blood unit tests, and build a dev binary (use --release for production)
+blood check
+blood test
+blood build --dev -o bin/weir
+
+# Validate every self-contained example config
+for cfg in examples/*/weir.jsonc; do ./bin/weir check --config "$cfg"; done
+
+# Run end-to-end tests (boots bin/weir + supervised workerd against mock upstreams)
+node scripts/e2e_test.mjs
+
+# Build the static docs site
+cd docs && npm ci && npm run build`;
 ---
 
 <DocsLayout>
@@ -338,10 +363,35 @@ amp config model-providers add-router custom-url --workspace \\
     </p>
   </header>
 
-  <!-- 1. REQUEST FLOW -->
+  <!-- 1. QUICK START -->
+  <section class="osc-section" id="quick-start">
+    <div class="osc-section-head">
+      <h2>1. Quick Start</h2>
+    </div>
+    <p>
+      You only need <a href="https://github.com/anomalyco/blood" rel="noreferrer">Blood</a> and
+      <a href="https://github.com/cloudflare/workerd" rel="noreferrer">workerd</a> on your
+      <code>PATH</code> to run Weir locally.
+    </p>
+    <p>
+      Clone the repository, build the binary, and start one of the self-contained configs under
+      <code>examples/</code>:
+    </p>
+
+    <CodeBlock name="quickstart.sh" lang="bash" code={quickStartSnippet} lineNumbers={false} />
+
+    <p>
+      Browse <a href="https://github.com/elithrar/weir/tree/main/examples" rel="noreferrer"><code>examples/</code></a>
+      for pass-through, async OLAP taps, auth token exchange, and multi-provider routing configs,
+      or jump to <a href="#clients">Pointing Clients at Weir</a> for Claude Code, OpenCode, Pi,
+      Gemini CLI, and Amp.
+    </p>
+  </section>
+
+  <!-- 2. REQUEST FLOW -->
   <section class="osc-section" id="flow">
     <div class="osc-section-head">
-      <h2>1. Request Lifecycle</h2>
+      <h2>2. Request Lifecycle</h2>
     </div>
     <p>A native Blood binary owns ingress, routing, and metrics.</p>
     <p>
@@ -445,10 +495,10 @@ amp config model-providers add-router custom-url --workspace \\
     </ul>
   </section>
 
-  <!-- 2. DYNAMIC CODE EXECUTION -->
+  <!-- 3. DYNAMIC CODE EXECUTION -->
   <section class="osc-section" id="dynamic-code">
     <div class="osc-section-head">
-      <h2>2. Isolated, Hot-Swappable Interceptors</h2>
+      <h2>3. Isolated, Hot-Swappable Interceptors</h2>
     </div>
     <p>Dynamic interceptors are Weir's core feature.</p>
     <p>
@@ -458,7 +508,7 @@ amp config model-providers add-router custom-url --workspace \\
     <ul class="osc-list">
       <li><strong>Built for untrusted code</strong>: the sandbox isolates hooks from the gateway and from each other. A bad script cannot crash Weir, stall inference indefinitely, or read host credentials.</li>
       <li><strong>Authors separate from ops</strong>: security, ML, or product teams can write and iterate on interceptors independently from the platform team running the gateway.</li>
-      <li><strong>Fast hot-swaps</strong>: Blood hashes <code>(code, manifest, secrets)</code> into a <code>WorkerLoader</code> cache key, warming a fresh isolate in ~1–5 ms while active SSE streams finish on the previous version.</li>
+      <li><strong>Fast hot-swaps</strong>: Weir hashes <code>(code, manifest, secrets)</code> into a <code>WorkerLoader</code> cache key, warming a fresh isolate in ~1–5 ms while active SSE streams finish on the previous version.</li>
       <li><strong>Default-deny manifests</strong>: every interceptor in <code>interceptors/&lt;name&gt;/</code> declares the exact capabilities it needs, enforced outside the isolate:</li>
     </ul>
 
@@ -497,13 +547,15 @@ amp config model-providers add-router custom-url --workspace \\
     </div>
   </section>
 
-  <!-- 3. CONFIGURATION -->
+  <!-- 4. CONFIGURATION -->
   <section class="osc-section" id="config">
     <div class="osc-section-head">
-      <h2>3. Configuration (<code>weir.jsonc</code>)</h2>
+      <h2>4. Configuration (<code>weir.jsonc</code>)</h2>
     </div>
-    <p>Everything is JSONC.</p>
-    <p>No YAML, no TOML, no indentation-induced outages.</p>
+    <p>
+      Everything is JSONC, with <a href="/schemas/">schemas</a> for your agents to use.
+    </p>
+    <p>No YAML or TOML here.</p>
     <ul class="osc-list">
       <li><strong>Static boot settings</strong>: <code>server.listen</code>, <code>server.max_body_mb</code>, <code>workerd.*</code> CIDR denies, and <code>telemetry.*</code>.</li>
       <li><strong>Atomic hot-reloads</strong>: upstreams, <code>model_routes</code>, rules, and interceptor code swap live. Bad edits keep the last-known-good config running instead of paging you at 2 a.m.</li>
@@ -542,10 +594,10 @@ amp config model-providers add-router custom-url --workspace \\
     </details>
   </section>
 
-  <!-- 4. WRITING INTERCEPTORS -->
+  <!-- 5. WRITING INTERCEPTORS -->
   <section class="osc-section" id="interceptors">
     <div class="osc-section-head">
-      <h2>4. Writing Interceptors (TypeScript)</h2>
+      <h2>5. Writing Interceptors (TypeScript)</h2>
     </div>
     <p>
       Write a hook once against normalized <code>CanonicalRequest</code> and
@@ -556,7 +608,7 @@ amp config model-providers add-router custom-url --workspace \\
       and OpenCode, even when translating across providers.
     </p>
     <ul class="osc-list">
-      <li><strong>Streaming lookahead</strong>: post hooks get a configurable sliding holdback window (64 bytes below) so secrets split across SSE chunks never slip through.</li>
+      <li><strong>Streaming lookahead</strong>: post hooks get a configurable sliding holdback window (64 bytes below) so secrets split across SSE chunks don't slip through.</li>
       <li><strong>Tri-state auth</strong>: auth hooks return <code>ctx.allow()</code>, <code>ctx.deny()</code> (hard reject, never falls back), or <code>ctx.abstain()</code>.</li>
     </ul>
 
@@ -609,10 +661,10 @@ amp config model-providers add-router custom-url --workspace \\
     </details>
   </section>
 
-  <!-- 5. POINTING CLIENTS AT WEIR -->
+  <!-- 6. POINTING CLIENTS AT WEIR -->
   <section class="osc-section" id="clients">
     <div class="osc-section-head">
-      <h2>5. Pointing Clients at Weir</h2>
+      <h2>6. Pointing Clients at Weir</h2>
     </div>
     <p>Your existing upstream keys keep working out of the box.</p>
     <p>
@@ -669,12 +721,12 @@ amp config model-providers add-router custom-url --workspace \\
     </div>
   </section>
 
-  <!-- 6. BUILT-IN OTEL LATENCY VISIBILITY -->
+  <!-- 7. BUILT-IN OTEL LATENCY VISIBILITY -->
   <section class="osc-section" id="metrics">
     <div class="osc-section-head">
-      <h2>6. Built-In OTel Metrics (<code>/metrics</code>)</h2>
+      <h2>7. Built-In OTel Metrics (<code>/metrics</code>)</h2>
     </div>
-    <p>Blood wraps every hook automatically, so a slow inline script has nowhere to hide.</p>
+    <p>Weir wraps every interceptor automatically to measure its latency overhead.</p>
     <p>
       Token counters split by <code>auth_source</code> so billing stays accurate even on
       pass-through routes:
@@ -703,7 +755,7 @@ amp config model-providers add-router custom-url --workspace \\
           </tr>
           <tr>
             <td><code>weir_interceptor_ipc_overhead_ms</code></td>
-            <td>Local Blood ↔ workerd IPC framing and round-trip cost.</td>
+            <td>Local Weir ↔ workerd IPC framing and round-trip cost.</td>
           </tr>
           <tr>
             <td><code>weir_upstream_tokens_total</code></td>
@@ -714,10 +766,10 @@ amp config model-providers add-router custom-url --workspace \\
     </div>
   </section>
 
-  <!-- 7. ISOLATION MODEL -->
+  <!-- 8. ISOLATION MODEL -->
   <section class="osc-section" id="isolation-model">
     <div class="osc-section-head">
-      <h2>7. Isolation Model</h2>
+      <h2>8. Isolation Model</h2>
     </div>
     <p>
       Most LLM gateways force a trade-off between no custom code and running hooks inside the
@@ -766,6 +818,46 @@ amp config model-providers add-router custom-url --workspace \\
         </tbody>
       </table>
     </div>
+  </section>
+
+  <!-- 9. CONTRIBUTING -->
+  <section class="osc-section" id="contributing">
+    <div class="osc-section-head">
+      <h2>9. Contributing</h2>
+    </div>
+    <p>Weir is built around a small, curated core and a wide open interceptor layer.</p>
+    <p>
+      If you want to build from source, test a local change, or propose an improvement, start
+      below.
+    </p>
+
+    <h3 id="building-from-source">Building from source</h3>
+    <p>
+      Install <a href="https://github.com/anomalyco/blood" rel="noreferrer">Blood</a> (<code>v0.0.30+</code>)
+      and <a href="https://github.com/cloudflare/workerd" rel="noreferrer">workerd</a>, plus
+      Node.js 22+ if you want to run the end-to-end suite or build the docs:
+    </p>
+
+    <CodeBlock name="build.sh" lang="bash" code={contributingBuildSnippet} lineNumbers={false} />
+
+    <ul class="osc-list">
+      <li><strong>Core and dispatcher</strong>: Blood ingress, auth, routing, and metrics live in <code>src/</code>. The local workerd dispatcher and interceptor SDK live in <code>workerd/</code>.</li>
+      <li><strong>Self-contained examples</strong>: Every directory under <code>examples/</code> is isolated with its own <code>weir.jsonc</code> and <code>interceptors/</code>.</li>
+      <li><strong>External workerd mode</strong>: <code>weir serve</code> supervises <code>workerd serve --experimental</code> by default. Pass <code>--workerd-external</code> to run it as a separate sidecar process.</li>
+    </ul>
+
+    <h3 id="contribution-policy">Contribution policy</h3>
+    <p>Weir's contribution policy is centered around issues.</p>
+    <p>
+      Open an <a href="https://github.com/elithrar/weir/issues" rel="noreferrer">issue on GitHub</a>
+      to describe the problem you are hitting. You can propose a potential solution and link to a
+      fork, include a prompt, or share code snippets directly in the issue.
+    </p>
+    <ul class="osc-list">
+      <li><strong>Curated core and APIs</strong>: We intentionally curate what goes into Weir, which APIs it exposes, and how it works. Not all contributions will be accepted.</li>
+      <li><strong>Problems before PRs</strong>: Describing your problem and potential approaches (ideally with as little slop as possible) helps find more durable, maintainable solutions than merging drive-by PRs. It also avoids the emotional attachment to labor put into a PR that gets rejected because it is not the right fit.</li>
+      <li><strong>Interceptors first</strong>: Weir is extensible by the nature of its interceptor model. The goal is to keep the core extremely lightweight so the majority of customization happens by simply writing interceptors.</li>
+    </ul>
   </section>
 
   <!-- WHAT IS A WEIR? -->

@@ -9,4 +9,5 @@ node_modules/
 dist/
 .astro/
 .cloudflare/
+docs/public/schemas/
 .DS_Store

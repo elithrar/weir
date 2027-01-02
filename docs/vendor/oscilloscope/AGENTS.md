@@ -28,8 +28,9 @@ Add `echarts` for ECharts components, or `@pierre/diffs` for `oscilloscope/code`
 - Follow imports in `demo/Catalogue.tsx` to the component examples. Keep page layout in `demo/`.
 - Follow `theme.css` to the tokens and component rules in `theme/`. Scope selectors to
   the theme and prefer `data-kumo-component` and `data-kumo-part` where available.
-- Use `Dialog` from `oscilloscope/dialog` for scrollable inspectors with Kumo menus.
-  Edit `src/dialog.tsx` and run `npm run build:dialog` to regenerate the shipped module and types.
+- Use `Dialog` and `AboutDialog` from `oscilloscope/dialog` for scrollable inspectors with Kumo menus
+  and System OS-style About modals. Edit `src/dialog.tsx` and run `npm run build:dialog` to regenerate
+  the shipped module and types.
 - Use `Waveform` from `oscilloscope/waveform` for live audio and dictation traces.
   Edit `src/waveform.tsx` and run `npm run build:waveform` to regenerate the shipped module and types.
 - Use `CodeBlock` from `oscilloscope/code` (or `preloadCodeBlock` / `renderCodeBlockHTML` from

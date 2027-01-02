@@ -7,6 +7,7 @@ Concise working guide for coding agents modifying **Weir** (`github.com/elithrar
 - `src/` — Blood (`blood` v0.0.30+) gateway core: ingress, TLS/AWS-LC, JSONC parsing/validation (`jsonc.blood`, `config.blood`), 3-tier auth & cryptographic JWT verification (`auth.blood`), rule matching (`rules.blood`), zero-loss / IR protocol translation (`ir.blood`, `proxy.blood`), OTel/Prometheus histograms (`telemetry.blood`), and `workerd` IPC/supervision (`workerd.blood`, `main.blood`).
 - `workerd/` — Local `workerd` Dispatcher (`dispatcher.js`) and SDK (`sdk/index.js`). Uses `WorkerLoader` (`env.LOADER.get(cacheKey, ...)`) to run hot-reloadable JS/TS interceptors in isolated V8 isolates.
 - `examples/*` — Self-contained examples; each directory must stay isolated with its own `weir.jsonc`, `interceptors/`, and `README.md`.
+- `schemas/` — JSON Schema (Draft 2020-12) definitions for `weir.jsonc` (`schemas/weir.schema.json`) and interceptor manifests (`schemas/manifest.schema.json`), also published at `https://weir.questionable.services/schemas/`.
 - `docs/` — Single-page static Astro site styled with vendored `elithrar/oscilloscope` (`docs/vendor/oscilloscope/`), deployed to Cloudflare Workers Static Assets (`weir-docs` → `weir.questionable.services`).
 - `scripts/e2e_test.mjs` — End-to-end test booting compiled `bin/weir serve` + supervised `workerd` against local mock OpenAI, Anthropic, and OLAP servers.
 
@@ -28,7 +29,7 @@ Blood gotchas:
 
 ## Configuration (`weir.jsonc`)
 
-- Format is **JSONC only** (no YAML/TOML). Always validate with `weir check --config <path>`.
+- Format is **JSONC only** (no YAML/TOML). Schemas live in `schemas/weir.schema.json` and `schemas/manifest.schema.json`; always validate with `weir check --config <path>`.
 - **Static boot config** (restart required): `server.*`, `workerd.*`, `telemetry.*`.
 - **Hot-reloadable config** (atomic swap, validated with the same checks as `weir check`): `upstreams`, `model_routes`, `auth`, `rules`, and `interceptors/`. Invalid reloads must keep the last-known-good snapshot active.
 - **Security invariants**:

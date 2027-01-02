@@ -1,4 +1,4 @@
-/* Import official elithrar/oscilloscope v0.4.0 theme (includes theme/code.css & dialog.css) */
+/* Import official elithrar/oscilloscope v0.4.1 theme (includes theme/code.css & dialog.css) */
 @import "oscilloscope/theme.css";
 @import "@fontsource/fira-mono/latin-700.css";
 
@@ -211,6 +211,20 @@ summary:focus-visible {
   text-transform: uppercase;
   letter-spacing: 0.06em;
   margin: 0;
+}
+
+.osc-sheet h3 {
+  font-size: 0.82rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  margin: 1.35rem 0 0.55rem 0;
+  color: var(--osc-ink);
+  scroll-margin-top: 4.5rem;
+}
+
+.osc-sheet h3:focus {
+  outline: none;
 }
 
 /* Minimal Oscilloscope Flow diagram (light/dark token-aware) */
@@ -556,7 +570,10 @@ dialog.osc-about-dialog {
 
 /* Command palette dialog */
 dialog.osc-palette-dialog {
-  width: min(35rem, 94vw);
+  width: min(
+    35rem,
+    calc(100vw - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) - 1.5rem)
+  );
   margin: min(11vh, 5.5rem) auto auto;
   padding: 5px;
 }
@@ -585,7 +602,7 @@ dialog.osc-palette-dialog {
   flex: 1;
   min-width: 0;
   font-family: var(--osc-mono);
-  font-size: var(--osc-body);
+  font-size: var(--osc-field-font, var(--osc-body));
   line-height: 1.45;
   color: var(--osc-ink);
   background: transparent;

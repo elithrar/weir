@@ -4,10 +4,12 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "astro dev",
+    "sync:schemas": "node -e \"import('node:fs').then(fs=>{if(!fs.existsSync('../schemas'))return;fs.mkdirSync('public/schemas',{recursive:true});for(const f of fs.readdirSync('../schemas'))if(f.endsWith('.json'))fs.copyFileSync('../schemas/'+f,'public/schemas/'+f);})\"",
+    "prebuild": "npm run sync:schemas",
+    "dev": "npm run sync:schemas && astro dev",
     "build": "astro build",
     "preview": "astro preview",
-    "deploy": "astro build && cf deploy ./dist"
+    "deploy": "npm run build && cf deploy ./dist"
   },
   "dependencies": {
     "@fontsource/fira-mono": "^5.2.5",

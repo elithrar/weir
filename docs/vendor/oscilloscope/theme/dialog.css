@@ -88,4 +88,91 @@
       padding: 8px;
     }
   }
+
+  /* System OS-style About dialog (works with AboutDialog or static HTML). */
+  .osc-dialog.osc-about-dialog {
+    width: min(31rem, 92vw);
+  }
+  .osc-about-dialog > .osc-dialog-body,
+  .osc-about-body {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 1.25rem;
+    padding: 2rem 1.75rem 2.1rem;
+  }
+  .osc-about-logo-plate {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    max-inline-size: 100%;
+    background: var(--osc-about-plate-bg, #000000);
+    border: 1px solid var(--osc-edge);
+    box-shadow: var(--osc-bevel);
+    padding: 1rem 1.75rem;
+
+    & > :is(img, svg) {
+      display: block;
+      max-inline-size: 100%;
+      height: auto;
+    }
+  }
+  .osc-about-logo {
+    display: block;
+    width: 216px;
+    max-inline-size: 100%;
+    height: auto;
+  }
+  .osc-about-version {
+    margin: 0;
+    font-size: var(--osc-small);
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--osc-muted);
+  }
+  .osc-about-lines {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.45rem;
+    font-size: var(--osc-body);
+    line-height: 1.5;
+    max-inline-size: 44ch;
+
+    & > p {
+      margin: 0;
+    }
+    & a {
+      color: var(--osc-link);
+      text-decoration: underline;
+      text-underline-offset: 0.2em;
+      text-decoration-thickness: 1px;
+    }
+  }
+  @media (max-width: 45rem) {
+    .osc-about-dialog > .osc-dialog-body,
+    .osc-about-body {
+      gap: 1rem;
+      padding: 1.5rem 1.125rem 1.625rem;
+    }
+    .osc-about-logo-plate {
+      padding: 0.75rem 1.25rem;
+    }
+    .osc-about-logo {
+      width: 148px;
+    }
+  }
+  @media (max-width: 35rem) {
+    .osc-about-dialog > .osc-dialog-body,
+    .osc-about-body {
+      padding: 1.25rem 0.875rem 1.375rem;
+    }
+  }
+}
+
+@media (forced-colors: active) {
+  :where([data-theme="oscilloscope"]) .osc-about-logo-plate {
+    border-color: CanvasText;
+  }
 }

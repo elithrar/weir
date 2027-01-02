@@ -48,17 +48,30 @@
       & .relative {
         inline-size: min(15.75rem, 100%);
       }
-      & input {
-        font-size: 1rem;
-      }
       & .grid-cols-7 button {
         min-block-size: var(--osc-key-sm);
       }
     }
-    /* Avoid focus zoom on iOS without disabling pinch-to-zoom. */
-    :is(input, textarea).kumo-input-placeholder,
-    .kumo-input-placeholder :is(input, textarea) {
+    /* Avoid focus zoom on iOS without disabling pinch-to-zoom. Covers both
+       Kumo fields (via --osc-field-font) and native form controls. */
+    :where(
+      input:not(
+        [type="button" i],
+        [type="checkbox" i],
+        [type="color" i],
+        [type="file" i],
+        [type="hidden" i],
+        [type="image" i],
+        [type="radio" i],
+        [type="range" i],
+        [type="reset" i],
+        [type="submit" i]
+      ),
+      textarea,
+      select
+    ) {
       --osc-field-font: max(1rem, 16px);
+      font-size: var(--osc-field-font);
     }
   }
 }

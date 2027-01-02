@@ -1,0 +1,493 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://weir.questionable.services/schemas/weir.schema.json",
+  "title": "Weir Gateway Configuration (weir.jsonc)",
+  "description": "Top-level JSONC configuration for the Weir self-hosted LLM gateway. Static boot sections (server, workerd, telemetry) require a restart on change; upstreams, model_routes, auth, and rules hot-reload atomically.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["upstreams"],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional JSON Schema URI for editor and agent validation."
+    },
+    "server": {
+      "$ref": "#/$defs/ServerConfig"
+    },
+    "workerd": {
+      "$ref": "#/$defs/WorkerdConfig"
+    },
+    "telemetry": {
+      "$ref": "#/$defs/TelemetryConfig"
+    },
+    "auth": {
+      "$ref": "#/$defs/AuthConfig"
+    },
+    "upstreams": {
+      "type": "object",
+      "description": "Named upstream inference provider definitions. At least one upstream must be configured.",
+      "minProperties": 1,
+      "additionalProperties": {
+        "$ref": "#/$defs/UpstreamConfig"
+      }
+    },
+    "model_routes": {
+      "type": "array",
+      "description": "Ordered glob routes mapping requested model names to configured upstreams.",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/ModelRoute"
+      }
+    },
+    "rules": {
+      "type": "array",
+      "description": "Priority-ordered interception rules attaching inline and tap Dynamic Workers to auth, pre, and post stages.",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/RuleConfig"
+      }
+    }
+  },
+  "$defs": {
+    "ServerConfig": {
+      "type": "object",
+      "description": "Static boot-time HTTP ingress and runtime budget settings (restart required on change).",
+      "additionalProperties": false,
+      "properties": {
+        "listen": {
+          "type": "string",
+          "default": "127.0.0.1:8787",
+          "description": "Address and port Weir listens on (host:port)."
+        },
+        "workerd_addr": {
+          "type": "string",
+          "default": "127.0.0.1:18787",
+          "description": "Loopback TCP address for the local workerd dispatcher."
+        },
+        "workerd_socket": {
+          "type": "string",
+          "default": "",
+          "description": "Optional Unix domain socket path for workerd IPC."
+        },
+        "admin_socket": {
+          "type": "string",
+          "default": "",
+          "description": "Optional Unix domain socket path for local admin/reload commands."
+        },
+        "interceptors_dir": {
+          "type": "string",
+          "default": "./interceptors",
+          "description": "Directory containing per-interceptor subdirectories (<name>/manifest.jsonc + entry module)."
+        },
+        "trusted_proxy_headers": {
+          "type": "boolean",
+          "default": false,
+          "description": "When true, trust X-Gateway-* identity headers injected by an upstream proxy."
+        },
+        "inline_budget_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 150,
+          "description": "Total latency budget in milliseconds across inline interceptors on a single request."
+        },
+        "max_body_mb": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 512,
+          "default": 32,
+          "description": "Maximum request body size in MiB (1..512)."
+        },
+        "media_ipc_max_field_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 4096,
+          "description": "Byte threshold above which embedded base64/data-URI media blobs are replaced with [weir:media_omitted ...] placeholders on hook IPC while preserving original bytes upstream."
+        }
+      }
+    },
+    "WorkerdConfig": {
+      "type": "object",
+      "description": "Static boot-time workerd supervision and sandbox settings (restart required on change).",
+      "additionalProperties": false,
+      "properties": {
+        "binary": {
+          "type": "string",
+          "default": "workerd",
+          "description": "Path or binary name of the workerd executable."
+        },
+        "external": {
+          "type": "boolean",
+          "default": false,
+          "description": "When true, connect to an externally managed workerd process instead of supervising one."
+        },
+        "dispatcher_path": {
+          "type": "string",
+          "default": "./workerd/dispatcher.js",
+          "description": "Path to Weir's workerd dispatcher entrypoint script."
+        },
+        "allow_private": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow EgressProxy to reach RFC1918/private addresses (deny_cidrs still apply)."
+        },
+        "deny_cidrs": {
+          "type": "array",
+          "default": ["169.254.0.0/16", "fe80::/10"],
+          "description": "CIDR ranges always blocked from interceptor outbound HTTP requests (e.g. cloud metadata and link-local).",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "isolate_memory_mb": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3584,
+          "default": 64,
+          "description": "Per-isolate V8 memory limit in MiB (max 3584)."
+        }
+      }
+    },
+    "TelemetryConfig": {
+      "type": "object",
+      "description": "Static boot-time OpenTelemetry and Prometheus settings (restart required on change).",
+      "additionalProperties": false,
+      "properties": {
+        "service_name": {
+          "type": "string",
+          "default": "weir",
+          "description": "OTel service.name resource attribute."
+        },
+        "otlp_endpoint": {
+          "type": "string",
+          "default": "",
+          "description": "Optional OTLP/HTTP export endpoint URL."
+        },
+        "record_payload_hashes": {
+          "type": "boolean",
+          "default": true,
+          "description": "Record SHA-256 payload hashes in audit and telemetry records."
+        }
+      }
+    },
+    "KeyFingerprintEntry": {
+      "type": "object",
+      "description": "Static identity mapping for a pass-through API key fingerprint (sha256(key)[0..12]).",
+      "additionalProperties": false,
+      "required": ["user"],
+      "properties": {
+        "user": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Principal identifier attributed to requests matching this key fingerprint."
+        },
+        "groups": {
+          "type": "array",
+          "default": [],
+          "description": "Groups assigned to this principal for rule matching.",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "JwtIssuerConfig": {
+      "type": "object",
+      "description": "Stateless OIDC / JWT issuer verified cryptographically in Weir.",
+      "additionalProperties": false,
+      "required": ["issuer", "key_ref"],
+      "properties": {
+        "issuer": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Expected JWT iss claim."
+        },
+        "algorithm": {
+          "type": "string",
+          "enum": ["HS256", "HS384", "HS512", "EdDSA"],
+          "default": "HS256",
+          "description": "JWT verification algorithm."
+        },
+        "key_ref": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(env|file):.+$",
+          "description": "Secret key reference (env:VAR_NAME or file:/path/to/key). Never store keys inline."
+        },
+        "jwks_url": {
+          "type": "string",
+          "default": "",
+          "description": "Optional JWKS URL metadata for the issuer."
+        },
+        "audience": {
+          "type": "string",
+          "default": "",
+          "description": "Expected JWT aud claim, if enforced."
+        },
+        "groups_claim": {
+          "type": "string",
+          "default": "groups",
+          "description": "JWT claim containing user group names."
+        },
+        "user_claim": {
+          "type": "string",
+          "default": "sub",
+          "description": "JWT claim containing the user identifier."
+        },
+        "fail_closed": {
+          "type": "boolean",
+          "default": true,
+          "description": "Reject requests when a token from this issuer fails verification."
+        }
+      }
+    },
+    "AuthConfig": {
+      "type": "object",
+      "description": "Hot-reloadable authentication attribution and JWT issuer configuration.",
+      "additionalProperties": false,
+      "properties": {
+        "default_groups": {
+          "type": "array",
+          "default": ["default"],
+          "description": "Groups applied when no explicit principal mapping matches.",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "key_fingerprints": {
+          "type": "object",
+          "default": {},
+          "description": "Map of 12-hex-char SHA-256 key fingerprints to principals and groups.",
+          "additionalProperties": {
+            "$ref": "#/$defs/KeyFingerprintEntry"
+          }
+        },
+        "jwt_issuers": {
+          "type": "array",
+          "default": [],
+          "description": "Configured JWT issuers for cryptographic admission verification.",
+          "items": {
+            "$ref": "#/$defs/JwtIssuerConfig"
+          }
+        },
+        "admission_header": {
+          "type": "string",
+          "default": "x-weir-api-key",
+          "description": "Header carrying gateway-level admission credentials (always stripped before upstream dispatch)."
+        }
+      }
+    },
+    "UpstreamConfig": {
+      "type": "object",
+      "description": "Hot-reloadable upstream inference provider configuration.",
+      "additionalProperties": false,
+      "properties": {
+        "base_url": {
+          "type": "string",
+          "default": "",
+          "description": "Upstream provider base URL."
+        },
+        "protocol": {
+          "type": "string",
+          "enum": [
+            "openai_responses",
+            "openai_chat",
+            "anthropic_messages",
+            "gemini",
+            "vertex_model_garden",
+            "bedrock_converse",
+            "opencode"
+          ],
+          "default": "openai_responses",
+          "description": "Wire protocol spoken by this upstream."
+        },
+        "auth_mode": {
+          "type": "string",
+          "enum": ["passthrough", "managed", "exchange"],
+          "default": "passthrough",
+          "description": "Credential handling mode: passthrough forwards caller credentials, managed injects credential_ref, exchange uses auth interceptor output."
+        },
+        "credential_ref": {
+          "type": "string",
+          "default": "",
+          "description": "Secret reference for managed upstreams (e.g. env:ANTHROPIC_API_KEY or file:/run/secrets/token)."
+        },
+        "region": {
+          "type": "string",
+          "default": "",
+          "description": "Cloud region for regional upstreams such as Bedrock or Vertex."
+        },
+        "stamp_upstream_user_hash": {
+          "type": "boolean",
+          "default": false,
+          "description": "When true, stamp a SHA-256 user/key hash onto upstream requests for audit correlation."
+        }
+      }
+    },
+    "ModelRoute": {
+      "type": "object",
+      "description": "Maps a model glob pattern to a declared upstream name.",
+      "additionalProperties": false,
+      "required": ["pattern", "upstream"],
+      "properties": {
+        "pattern": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Glob pattern matched against the requested model name (e.g. gpt-*, claude-*, vertex/*)."
+        },
+        "upstream": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Key in the top-level upstreams map."
+        },
+        "strip_prefix": {
+          "type": "string",
+          "default": "",
+          "description": "Optional prefix stripped from the model name before forwarding upstream."
+        }
+      }
+    },
+    "StreamWindowConfig": {
+      "type": "object",
+      "description": "Streaming batching and sliding lookahead holdback settings for post-inference interceptors.",
+      "additionalProperties": false,
+      "properties": {
+        "coalesce_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 15,
+          "description": "Token coalescing window in milliseconds before invoking the interceptor."
+        },
+        "holdback_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Sliding tail buffer in bytes held back across SSE chunks to catch patterns split across chunk boundaries."
+        }
+      }
+    },
+    "InterceptorStep": {
+      "type": "object",
+      "description": "Single interceptor invocation attached to a rule stage.",
+      "additionalProperties": false,
+      "required": ["interceptor"],
+      "properties": {
+        "interceptor": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Interceptor name matching a subdirectory and manifest.name inside server.interceptors_dir."
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["inline", "tap"],
+          "default": "inline",
+          "description": "inline runs synchronously on the request/stream path; tap runs out-of-band via ctx.waitUntil() with zero TTFT impact."
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 50,
+          "description": "Per-invocation timeout in milliseconds."
+        },
+        "failure": {
+          "type": "string",
+          "enum": ["fail_closed", "fail_open"],
+          "default": "fail_closed",
+          "description": "Behavior when the interceptor times out or errors. Tap interceptors must use fail_open."
+        },
+        "stream": {
+          "$ref": "#/$defs/StreamWindowConfig"
+        }
+      },
+      "if": {
+        "properties": {
+          "mode": { "const": "tap" }
+        },
+        "required": ["mode"]
+      },
+      "then": {
+        "properties": {
+          "failure": { "const": "fail_open" }
+        }
+      }
+    },
+    "RuleMatch": {
+      "type": "object",
+      "description": "Predicate selecting which requests trigger a rule.",
+      "additionalProperties": false,
+      "properties": {
+        "all": {
+          "type": "boolean",
+          "default": false,
+          "description": "Match every request regardless of route, upstream, model, or group."
+        },
+        "routes": {
+          "type": "array",
+          "default": [],
+          "description": "Ingress API paths to match (e.g. /v1/responses, /v1/messages).",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "upstreams": {
+          "type": "array",
+          "default": [],
+          "description": "Resolved upstream names to match.",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "models": {
+          "type": "array",
+          "default": [],
+          "description": "Model name patterns to match.",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "groups": {
+          "type": "array",
+          "default": [],
+          "description": "Authenticated principal groups to match.",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "RuleConfig": {
+      "type": "object",
+      "description": "Priority-ordered rule wiring interceptors into auth, pre, and post stages.",
+      "additionalProperties": false,
+      "required": ["id"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Unique rule identifier."
+        },
+        "priority": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 100,
+          "description": "Execution order priority (lower numbers run first)."
+        },
+        "match_on": {
+          "$ref": "#/$defs/RuleMatch"
+        },
+        "auth": {
+          "type": "array",
+          "default": [],
+          "description": "Interceptors executed during the auth stage.",
+          "items": { "$ref": "#/$defs/InterceptorStep" }
+        },
+        "pre": {
+          "type": "array",
+          "default": [],
+          "description": "Interceptors executed before upstream inference dispatch.",
+          "items": { "$ref": "#/$defs/InterceptorStep" }
+        },
+        "post": {
+          "type": "array",
+          "default": [],
+          "description": "Interceptors executed on upstream responses and SSE streams.",
+          "items": { "$ref": "#/$defs/InterceptorStep" }
+        }
+      }
+    }
+  }
+}

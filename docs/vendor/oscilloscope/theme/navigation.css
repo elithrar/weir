@@ -60,7 +60,7 @@
       border-block: 0;
       border-inline-end: 0;
       box-shadow: none;
-      font-size: var(--osc-label);
+      font-size: var(--osc-field-font, var(--osc-label));
     }
     & > :first-child {
       border-inline-start: 0;

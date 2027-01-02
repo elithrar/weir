@@ -102,3 +102,42 @@ function OpenDialog({
     })
   );
 }
+/** A System OS-style About modal with a framed logo plate and centered details. */
+export function AboutDialog({
+  logo,
+  version,
+  license,
+  description,
+  credit,
+  children,
+  plateBackground,
+  showPlate = true,
+  className,
+  ...dialogProps
+}) {
+  const hasLines =
+    version != null || license != null || description != null || credit != null || children != null;
+  const plateStyle =
+    plateBackground !== undefined ? { "--osc-about-plate-bg": plateBackground } : undefined;
+  return _jsxs(Dialog, {
+    ...dialogProps,
+    className: className ? "osc-about-dialog " + className : "osc-about-dialog",
+    children: [
+      logo != null &&
+        (showPlate
+          ? _jsx("div", { className: "osc-about-logo-plate", style: plateStyle, children: logo })
+          : logo),
+      hasLines &&
+        _jsxs("div", {
+          className: "osc-about-lines",
+          children: [
+            version != null && _jsx("p", { className: "osc-about-version", children: version }),
+            license != null && _jsx("p", { children: license }),
+            description != null && _jsx("p", { children: description }),
+            credit != null && _jsx("p", { children: credit }),
+            children,
+          ],
+        }),
+    ],
+  });
+}
