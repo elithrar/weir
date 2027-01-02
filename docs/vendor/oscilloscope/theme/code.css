@@ -1,0 +1,72 @@
+/* Syntax-highlighted code blocks powered by @pierre/diffs.
+   Override --osc-code-* tokens on the block or any ancestor to adjust sizing or surfaces. */
+:where([data-theme="oscilloscope"]) {
+  .osc-code {
+    position: relative;
+    border: 1px solid var(--osc-edge);
+    box-shadow: var(--osc-well);
+    background: var(--osc-code-bg, var(--osc-paper));
+    color: var(--osc-ink);
+    overflow: hidden;
+    min-inline-size: 0;
+  }
+
+  .osc-code-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.375rem 0.5rem 0.375rem 0.75rem;
+    background: var(--osc-shade);
+    border-bottom: 1px solid var(--osc-rule);
+    font-size: var(--osc-small);
+    line-height: 1.4;
+  }
+
+  .osc-code-filename {
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--osc-ink);
+    font-family: var(--osc-mono);
+    letter-spacing: 0.02em;
+  }
+
+  .osc-code-body {
+    position: relative;
+    min-inline-size: 0;
+    overflow-x: auto;
+    scrollbar-color: var(--osc-rule) transparent;
+    scrollbar-width: thin;
+
+    &:focus-visible {
+      outline: 2px solid var(--osc-focus);
+      outline-offset: -3px;
+    }
+
+    & diffs-container {
+      display: block;
+      inline-size: 100%;
+      border-radius: 0;
+    }
+  }
+
+  .osc-code-copy {
+    flex: none;
+  }
+
+  .osc-code-copy-floating {
+    position: absolute;
+    inset-block-start: 0.5rem;
+    inset-inline-end: 0.5rem;
+    z-index: 2;
+  }
+}
+
+@media (forced-colors: active) {
+  :where([data-theme="oscilloscope"]) .osc-code {
+    border-color: CanvasText;
+    outline: 1px solid CanvasText;
+  }
+}

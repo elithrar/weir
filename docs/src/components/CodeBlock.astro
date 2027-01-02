@@ -1,5 +1,5 @@
 ---
-import { preloadFile } from "@pierre/diffs/ssr";
+import { renderCodeBlockHTML } from "oscilloscope/code/ssr";
 import type { SupportedLanguages } from "@pierre/diffs";
 
 interface Props {
@@ -11,38 +11,12 @@ interface Props {
 
 const { name, lang, code, lineNumbers = true } = Astro.props;
 
-const { prerenderedHTML } = await preloadFile({
-  file: { name, lang, contents: code },
-  options: {
-    theme: { dark: "pierre-dark", light: "pierre-light" },
-    themeType: "system",
-    disableFileHeader: true,
-    disableLineNumbers: !lineNumbers,
-    overflow: "scroll",
-    unsafeCSS: `
-      :host {
-        --diffs-font-family: "Fira Mono", "SFMono-Regular", Consolas, monospace;
-        --diffs-font-size: 0.75rem;
-        --diffs-line-height: 1.55;
-        --diffs-light-bg: #f5f4ed;
-        --diffs-dark-bg: #161714;
-        --diffs-light: #20231f;
-        --diffs-dark: #f5f4ed;
-        --diffs-fg-number-override: light-dark(#6b6d64, #8b8e84);
-      }
-      [data-file] {
-        padding-block: 0.5rem;
-      }
-      [data-line] {
-        cursor: text;
-      }
-    `,
-  },
+const html = await renderCodeBlockHTML({
+  filename: name,
+  lang,
+  code,
+  showLineNumbers: lineNumbers,
 });
 ---
 
-<div class="osc-code-frame">
-  <diffs-container>
-    <template shadowrootmode="open" set:html={prerenderedHTML} />
-  </diffs-container>
-</div>
+<Fragment set:html={html} />

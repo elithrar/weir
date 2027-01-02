@@ -1,13 +1,6 @@
-/* Import official elithrar/oscilloscope theme stylesheets directly */
-@import "@fontsource/fira-mono/latin-400.css";
-@import "@fontsource/fira-mono/latin-500.css";
+/* Import official elithrar/oscilloscope v0.4.0 theme (includes theme/code.css & dialog.css) */
+@import "oscilloscope/theme.css";
 @import "@fontsource/fira-mono/latin-700.css";
-@import "../../vendor/oscilloscope/theme/tokens.css";
-@import "../../vendor/oscilloscope/theme/controls.css";
-@import "../../vendor/oscilloscope/theme/navigation.css";
-@import "../../vendor/oscilloscope/theme/data.css";
-@import "../../vendor/oscilloscope/theme/dialog.css";
-@import "../../vendor/oscilloscope/theme/accessibility.css";
 
 @media (prefers-color-scheme: dark) {
   :root[data-theme="oscilloscope"] {
@@ -224,26 +217,8 @@ summary:focus-visible {
 .osc-flow-panel {
   background: var(--osc-panel);
   border: 1px solid var(--osc-edge);
-  padding: 0.9rem 1rem 1rem 1rem;
+  padding: 1.05rem 1rem;
   margin: 0.9rem 0 1.15rem 0;
-}
-
-.osc-flow-label {
-  display: flex;
-  align-items: center;
-  gap: 0.65rem;
-  font-size: var(--osc-small);
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--osc-muted);
-  margin-bottom: 0.65rem;
-}
-
-.osc-flow-label::after {
-  content: "";
-  flex: 1;
-  height: 1px;
-  background: var(--osc-rule);
 }
 
 .osc-flow-svg {
@@ -540,19 +515,6 @@ table.isolate {
   padding: 0.7rem 0.9rem;
   margin: 0.85rem 0;
   font-size: var(--osc-label);
-}
-
-/* Pierre Diffs syntax-highlighted code frame */
-.osc-code-frame {
-  border: 1px solid var(--osc-edge);
-  box-shadow: var(--osc-well);
-  background: var(--osc-paper);
-  overflow: hidden;
-}
-
-.osc-code-frame diffs-container {
-  display: block;
-  width: 100%;
 }
 
 /* System OS About dialog */

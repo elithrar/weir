@@ -1,6 +1,6 @@
 {
   "name": "oscilloscope",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "private": true,
   "description": "Oscilloscope is a Kumo theme for technical, data-first websites.",
   "homepage": "https://oscilloscope.questionable.services/",
@@ -16,6 +16,12 @@
     "styles.d.ts",
     "theme.css",
     "theme",
+    "code.js",
+    "code.d.ts",
+    "code-ssr.js",
+    "code-ssr.d.ts",
+    "code-options.js",
+    "code-options.d.ts",
     "dialog.js",
     "dialog.d.ts",
     "waveform.js",
@@ -44,6 +50,14 @@
       "types": "./charts.d.ts",
       "import": "./charts.js"
     },
+    "./code": {
+      "types": "./code.d.ts",
+      "import": "./code.js"
+    },
+    "./code/ssr": {
+      "types": "./code-ssr.d.ts",
+      "import": "./code-ssr.js"
+    },
     "./dialog": {
       "types": "./dialog.d.ts",
       "import": "./dialog.js"
@@ -71,6 +85,7 @@
     "check:source": "npm run format:check && npm run lint && npm run typecheck && npm test && npm run test:package",
     "check": "npm run check:source && npm run build",
     "verify": "npm run check:source && npm run test:browser",
+    "build:code": "tsc --jsx react-jsx --declaration --moduleResolution bundler --module esnext --target es2023 --skipLibCheck --strict --outDir . src/code-options.ts src/code.tsx src/code-ssr.ts && oxfmt code-options.js code-options.d.ts code.js code.d.ts code-ssr.js code-ssr.d.ts",
     "build:dialog": "tsc --jsx react-jsx --declaration --moduleResolution bundler --module esnext --target es2023 --skipLibCheck --strict --outDir . src/dialog.tsx && oxfmt dialog.js dialog.d.ts",
     "build:waveform": "tsc --jsx react-jsx --declaration --moduleResolution bundler --module esnext --target es2023 --skipLibCheck --strict --outDir . src/waveform.tsx && oxfmt waveform.js waveform.d.ts",
     "types:charts": "tsc --allowJs --declaration --emitDeclarationOnly --moduleResolution bundler --module esnext --target es2023 --skipLibCheck --strict charts.js && oxfmt charts.d.ts",
@@ -83,6 +98,7 @@
     "@axe-core/playwright": "4.14.1",
     "@cloudflare/kumo": "2.22.0",
     "@phosphor-icons/react": "2.1.10",
+    "@pierre/diffs": "1.7.3",
     "@playwright/test": "1.66.1",
     "@types/geojson": "7946.0.16",
     "@types/node": "24.19.5",
@@ -104,6 +120,12 @@
   "peerDependencies": {
     "@cloudflare/kumo": "2.22.0",
     "@phosphor-icons/react": "^2.1.10",
+    "@pierre/diffs": "^1.0.0",
     "react": "^18.0.0 || ^19.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@pierre/diffs": {
+      "optional": true
+    }
   }
 }

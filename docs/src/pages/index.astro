@@ -350,10 +350,12 @@ amp config model-providers add-router custom-url --workspace \\
     </p>
 
     <div class="osc-flow-panel">
-      <div class="osc-flow-label"><span>FLOW</span></div>
-      <svg class="osc-flow-svg" viewBox="0 0 620 184" role="img" aria-label="Weir request flow: Client sends Responses API into Weir (containing auth/core, inline interceptors, and tap interceptors), then inline interceptors forward to the inference provider">
+      <svg class="osc-flow-svg" viewBox="0 0 620 184" role="img" aria-label="Weir bidirectional request and response flow: Client exchanges Responses API traffic with Weir (auth/core, bidirectional inline interceptors, and one-way async tap interceptors) and the inference provider">
         <defs>
           <marker id="osc-arrow" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+            <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--osc-muted)" />
+          </marker>
+          <marker id="osc-arrow-start" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
             <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--osc-muted)" />
           </marker>
         </defs>
@@ -363,17 +365,17 @@ amp config model-providers add-router custom-url --workspace \\
         <rect class="osc-flow-group-bg" x="178" y="6" width="48" height="16" />
         <text class="osc-flow-group-label" x="202" y="17.5">WEIR</text>
 
-        <!-- Incoming Responses API label + arrow -->
+        <!-- Bidirectional Responses API edge -->
         <text class="osc-flow-edge-label" x="125" y="77">RESPONSES</text>
         <text class="osc-flow-edge-label" x="125" y="88">API</text>
-        <path class="osc-flow-edge" d="M 84 97 L 175 97" marker-end="url(#osc-arrow)" />
+        <path class="osc-flow-edge" d="M 89 97 L 175 97" marker-start="url(#osc-arrow-start)" marker-end="url(#osc-arrow)" />
 
-        <!-- Branch connectors inside Weir -->
-        <path class="osc-flow-edge" d="M 280 97 L 294 97 Q 304 97 304 87 L 304 68 Q 304 58 314 58 L 323 58" marker-end="url(#osc-arrow)" />
-        <path class="osc-flow-edge" d="M 280 97 L 294 97 Q 304 97 304 107 L 304 122 Q 304 132 314 132 L 323 132" marker-end="url(#osc-arrow)" />
+        <!-- Bidirectional inline branch + one-way async tap branch inside Weir -->
+        <path class="osc-flow-edge" d="M 285 97 L 294 97 Q 304 97 304 87 L 304 68 Q 304 58 314 58 L 323 58" marker-start="url(#osc-arrow-start)" marker-end="url(#osc-arrow)" />
+        <path class="osc-flow-edge" d="M 294 97 Q 304 97 304 107 L 304 122 Q 304 132 314 132 L 323 132" marker-end="url(#osc-arrow)" />
 
-        <!-- Outgoing arrow to Inference Provider -->
-        <path class="osc-flow-edge" d="M 452 58 L 495 58" marker-end="url(#osc-arrow)" />
+        <!-- Bidirectional edge to Inference Provider -->
+        <path class="osc-flow-edge" d="M 457 58 L 495 58" marker-start="url(#osc-arrow-start)" marker-end="url(#osc-arrow)" />
 
         <!-- Node: CLIENT -->
         <g class="osc-flow-node">
