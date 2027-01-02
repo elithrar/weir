@@ -419,14 +419,6 @@ details.osc-disclosure[open] .osc-chevron {
   max-width: 100%;
 }
 
-.osc-code-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 0.7rem;
-  min-width: 0;
-  max-width: 100%;
-}
-
 .osc-disclosure-note {
   margin: 0 0 0.65rem 0;
   font-size: var(--osc-label);

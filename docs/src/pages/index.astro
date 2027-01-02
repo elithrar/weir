@@ -230,7 +230,9 @@ export default {
   },
 };`;
 
-const wasmBloodExample = `// interceptors/policy-guard/src/lib.blood
+const wasmBloodExample = `// Build (using sdk/blood):
+//   blood build policy_guard --target wasm32-unknown-unknown --emit cdylib \\
+//     --wasm-stack-size 131072 -o hook.wasm
 namespace policy_guard
 
 @export("weir_pre")
@@ -708,11 +710,27 @@ cd docs && npm ci && npm run build`;
       workerd with JSPI, so host crypto, scoped HTTP, and telemetry work with zero JS glue:
     </p>
 
-    <details class="osc-disclosure" id="example-wasm-policy-guard">
+    <details class="osc-disclosure" id="example-wasm-policy-check">
       <summary>
         <span class="osc-summary-left">
           <span class="osc-chevron" aria-hidden="true">▸</span>
-          <span class="osc-summary-text"><strong>policy-guard</strong> — Blood → Wasm (<code>entry: "hook.wasm"</code>)</span>
+          <span class="osc-summary-text"><strong>policy-check.blood</strong> — Inline pre + host crypto &amp; scoped HTTP</span>
+        </span>
+        <span class="osc-summary-meta">
+          <span class="osc-badge osc-badge--wasm">WASM</span>
+          <span class="osc-badge osc-badge--inline">INLINE</span>
+        </span>
+      </summary>
+      <div class="osc-disclosure-body">
+        <CodeBlock name="policy-check.blood" lang="rust" code={wasmBloodExample} />
+      </div>
+    </details>
+
+    <details class="osc-disclosure" id="example-wasm-manifest">
+      <summary>
+        <span class="osc-summary-left">
+          <span class="osc-chevron" aria-hidden="true">▸</span>
+          <span class="osc-summary-text"><strong>manifest.jsonc</strong> — Pure Wasm entry (<code>hook.wasm</code>) + capabilities</span>
         </span>
         <span class="osc-summary-meta">
           <span class="osc-badge osc-badge--wasm">WASM</span>
@@ -720,14 +738,7 @@ cd docs && npm ci && npm run build`;
         </span>
       </summary>
       <div class="osc-disclosure-body">
-        <p class="osc-disclosure-note">
-          Build with <code>blood build policy_guard --target wasm32-unknown-unknown --emit cdylib --wasm-stack-size 131072 -o hook.wasm</code>
-          (using <a href="https://github.com/elithrar/weir/tree/main/sdk/blood" rel="noreferrer"><code>sdk/blood</code></a>).
-        </p>
-        <div class="osc-code-stack">
-          <CodeBlock name="lib.blood" lang="rust" code={wasmBloodExample} />
-          <CodeBlock name="manifest.jsonc" lang="jsonc" code={wasmManifestExample} />
-        </div>
+        <CodeBlock name="manifest.jsonc" lang="jsonc" code={wasmManifestExample} />
       </div>
     </details>
   </section>
