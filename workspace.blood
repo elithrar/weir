@@ -1,0 +1,11 @@
+Workspace {
+    members: [
+        ".",
+        "sdk/blood",
+        "examples/06-wasm-blood-policy-guard/interceptors/policy-guard",
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

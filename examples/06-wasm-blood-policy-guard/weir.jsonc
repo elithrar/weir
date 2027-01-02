@@ -1,0 +1,56 @@
+// Self-contained example: pure Blood -> WebAssembly pre-inference interceptor.
+//
+// Build the Wasm hook (requires lld / wasm-ld on PATH):
+//   blood build policy_guard --target wasm32-unknown-unknown --emit cdylib --wasm-stack-size 131072 \
+//     -o examples/06-wasm-blood-policy-guard/interceptors/policy-guard/hook.wasm
+//
+// Run:
+//   WEIR_KEY_AUDIT_HMAC_V1="0123456789abcdef0123456789abcdef" \
+//   WEIR_SECRET_POLICY_TOKEN="policy-service-bearer-token" \
+//   ./bin/weir serve --config examples/06-wasm-blood-policy-guard/weir.jsonc
+{
+  "$schema": "https://weir.questionable.services/schemas/weir.schema.json",
+  "server": {
+    "listen": "127.0.0.1:8787",
+    "workerd_addr": "127.0.0.1:18787",
+    "interceptors_dir": "./interceptors",
+    "inline_budget_ms": 150
+  },
+  "workerd": {
+    "dispatcher_path": "../../workerd/dispatcher.js",
+    "allow_private": false,
+    "deny_cidrs": ["169.254.0.0/16", "fe80::/10"],
+    "isolate_memory_mb": 64
+  },
+  "upstreams": {
+    "openai": {
+      "base_url": "https://api.openai.com",
+      "protocol": "openai_responses",
+      "auth_mode": "passthrough"
+    }
+  },
+  "model_routes": [
+    { "pattern": "gpt-*", "upstream": "openai" }
+  ],
+  "rules": [
+    {
+      "id": "wasm-policy-guard",
+      "priority": 10,
+      "match_on": { "upstreams": ["openai"] },
+      "pre": [
+        {
+          "interceptor": "policy-guard",
+          "mode": "inline",
+          "timeout_ms": 60,
+          "failure": "fail_closed"
+        }
+      ]
+    }
+  ],
+  "interceptor_grants": {
+    "policy-guard": {
+      "secrets": ["secret:policy_token"],
+      "crypto_keys": ["audit-hmac-v1"]
+    }
+  }
+}

@@ -916,3 +916,184 @@ test "refcounted GatewayState snapshots isolate in-flight reads across hot-reloa
         assert all_zero
     }
 }
+
+test "wasm binary validator enforces memory caps, forbids shared/multi/imported memory, and validates exports" {
+    // 1. Valid minimal Wasm exporting memory (1 initial page, max 4) and weir_pre function
+    // Type: () -> i32; Func: type 0; Memory: min 1 max 4; Export: "memory" (mem 0), "weir_pre" (func 0); Code: i32.const 0 end
+    let valid_wasm: Vec<u8> = [
+        0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x05u8, 0x01u8, 0x60u8, 0x00u8, 0x01u8, 0x7fu8,
+        0x03u8, 0x02u8, 0x01u8, 0x00u8,
+        0x05u8, 0x04u8, 0x01u8, 0x01u8, 0x01u8, 0x04u8,
+        0x07u8, 0x15u8, 0x02u8,
+            0x06u8, 0x6du8, 0x65u8, 0x6du8, 0x6fu8, 0x72u8, 0x79u8, 0x02u8, 0x00u8,
+            0x08u8, 0x77u8, 0x65u8, 0x69u8, 0x72u8, 0x5fu8, 0x70u8, 0x72u8, 0x65u8, 0x00u8, 0x00u8,
+        0x0au8, 0x06u8, 0x01u8, 0x04u8, 0x00u8, 0x41u8, 0x00u8, 0x0bu8,
+    ]
+    let summary = weir.wasm.validate_wasm_binary(valid_wasm.view_of(), 256)?
+    assert summary.initial_pages == 1
+    assert summary.exports_memory
+    assert summary.export_names.contains("weir_pre")
+    weir.wasm.validate_pure_wasm_exports(summary, ["pre"], "ok-hook")?
+
+    // Missing stage export fails closed
+    let missing_stage_err: bool = try {
+        weir.wasm.validate_pure_wasm_exports(summary, ["post"], "ok-hook")?
+        false
+    } catch {
+        weir.config.ConfigError { .. } => true
+    }
+    assert missing_stage_err
+
+    // 2. Memory bomb: (memory 16384) [1 GiB initial] rejected
+    let bomb_wasm: Vec<u8> = [
+        0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x05u8, 0x05u8, 0x01u8, 0x00u8, 0x80u8, 0x80u8, 0x01u8,
+    ]
+    let bomb_err: bool = try {
+        let _ = weir.wasm.validate_wasm_binary(bomb_wasm.view_of(), 256)?
+        false
+    } catch {
+        weir.config.ConfigError { .. } => true
+    }
+    assert bomb_err
+
+    // 3. Shared linear memory: (memory 1 2 shared) [flags 0x03] rejected
+    let shared_wasm: Vec<u8> = [
+        0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x05u8, 0x04u8, 0x01u8, 0x03u8, 0x01u8, 0x02u8,
+    ]
+    let shared_err: bool = try {
+        let _ = weir.wasm.validate_wasm_binary(shared_wasm.view_of(), 256)?
+        false
+    } catch {
+        weir.config.ConfigError { .. } => true
+    }
+    assert shared_err
+
+    // 4. Multi-memory (count = 2) rejected
+    let multi_mem: Vec<u8> = [
+        0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x05u8, 0x05u8, 0x02u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8,
+    ]
+    let multi_err: bool = try {
+        let _ = weir.wasm.validate_wasm_binary(multi_mem.view_of(), 256)?
+        false
+    } catch {
+        weir.config.ConfigError { .. } => true
+    }
+    assert multi_err
+
+    // 5. Imported memory (Import section desc kind 0x02) rejected
+    let import_mem: Vec<u8> = [
+        0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x02u8, 0x0bu8, 0x01u8,
+            0x03u8, 0x65u8, 0x6eu8, 0x76u8,
+            0x03u8, 0x6du8, 0x65u8, 0x6du8,
+            0x02u8, 0x00u8, 0x01u8,
+    ]
+    let import_mem_err: bool = try {
+        let _ = weir.wasm.validate_wasm_binary(import_mem.view_of(), 256)?
+        false
+    } catch {
+        weir.config.ConfigError { .. } => true
+    }
+    assert import_mem_err
+
+    // 6. Declared max pages exceeding cap rejected
+    let max_over: Vec<u8> = [
+        0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x05u8, 0x05u8, 0x01u8, 0x01u8, 0x01u8, 0x80u8, 0x04u8, // max = 512 > 256
+    ]
+    let max_err: bool = try {
+        let _ = weir.wasm.validate_wasm_binary(max_over.view_of(), 256)?
+        false
+    } catch {
+        weir.config.ConfigError { .. } => true
+    }
+    assert max_err
+
+    // 7. Bad magic rejected
+    let bad_magic: Vec<u8> = [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+    let magic_err: bool = try {
+        let _ = weir.wasm.validate_wasm_binary(bad_magic.view_of(), 256)?
+        false
+    } catch {
+        weir.config.ConfigError { .. } => true
+    }
+    assert magic_err
+
+    // 8. Duplicate non-custom section (two Import sections) rejected
+    let dup_sec: Vec<u8> = [
+        0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x02u8, 0x01u8, 0x00u8,
+        0x02u8, 0x01u8, 0x00u8,
+    ]
+    let dup_err: bool = try {
+        let _ = weir.wasm.validate_wasm_binary(dup_sec.view_of(), 256)?
+        false
+    } catch {
+        weir.config.ConfigError { .. } => true
+    }
+    assert dup_err
+}
+
+test "wasm manifest validation rejects ambiguous entry+wasm and detects rebuilt wasm in fingerprint" {
+    let cfg = weir.config.WeirConfig {}
+    cfg.upstreams.insert("openai", weir.config.UpstreamConfig { base_url: "https://api.openai.com" })
+
+    let manifests: Map<str, weir.config.InterceptorManifest> = Map.new()
+    manifests.insert("ambig", weir.config.InterceptorManifest {
+        name: "ambig",
+        entry: "hook.wasm",
+        wasm: "other.wasm",
+        stages: ["pre"],
+    })
+    manifests.insert("bad-ext", weir.config.InterceptorManifest {
+        name: "bad-ext",
+        entry: "index.ts",
+        stages: ["pre"],
+    })
+    manifests.insert("bad-pages", weir.config.InterceptorManifest {
+        name: "bad-pages",
+        entry: "hook.wasm",
+        stages: ["pre"],
+        limits: weir.config.ManifestLimits { max_memory_mb: 16, max_wasm_memory_pages: 300 },
+    })
+    let errs = weir.config.validate(cfg, manifests)
+    assert errs.len() == 3
+
+    // Verify interceptors_fingerprint changes when wasm_sha256 changes and WireInterceptor carries hash only
+    let l1: Map<str, weir.config.LoadedInterceptor> = Map.new()
+    l1.insert("w", weir.config.LoadedInterceptor {
+        name: "w",
+        manifest: weir.config.InterceptorManifest { name: "w", entry: "hook.wasm", stages: ["pre"] },
+        code: "",
+        code_sha256: "",
+        manifest_sha256: "m1",
+        wasm_bytes: [0x00u8, 0x61u8, 0x73u8, 0x6du8],
+        wasm_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        wasm_module_name: "hook.wasm",
+    })
+    let l2: Map<str, weir.config.LoadedInterceptor> = Map.new()
+    l2.insert("w", weir.config.LoadedInterceptor {
+        name: "w",
+        manifest: weir.config.InterceptorManifest { name: "w", entry: "hook.wasm", stages: ["pre"] },
+        code: "",
+        code_sha256: "",
+        manifest_sha256: "m1",
+        wasm_bytes: [0x00u8, 0x61u8, 0x73u8, 0x6du8],
+        wasm_sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        wasm_module_name: "hook.wasm",
+    })
+    assert weir.proxy.interceptors_fingerprint(l1) != weir.proxy.interceptors_fingerprint(l2)
+
+    provide { std.sys.Env.Test } {
+        let step = weir.config.InterceptorStep { interceptor: "w", mode: "inline", failure: "fail_closed" }
+        let wire = weir.workerd.resolve_wire_steps([step], l1, Map.new())
+        assert wire.len() == 1
+        assert wire[0].code.is_empty()
+        assert wire[0].wasm_sha256 == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        assert wire[0].wasm_module_name == "hook.wasm"
+    }
+}

@@ -1,0 +1,29 @@
+{
+  "$schema": "https://weir.questionable.services/schemas/manifest.schema.json",
+  "name": "policy-guard",
+  "entry": "hook.wasm",
+  "stages": ["pre"],
+  "capabilities": {
+    "telemetry": { "logs": true, "otel": true, "max_custom_metrics": 4 },
+    "mutate": true,
+    "http": {
+      "enabled": true,
+      "allow_inline": true,
+      "allowed_methods": ["POST"],
+      "allowed_hosts": ["policy.internal"],
+      "max_requests": 1,
+      "timeout_ms": 40,
+      "credentials": {
+        "policy.internal": "secret:policy_token"
+      }
+    },
+    "crypto": {
+      "enabled": true,
+      "keys": ["audit-hmac-v1"]
+    }
+  },
+  "limits": {
+    "max_memory_mb": 32,
+    "max_wasm_memory_pages": 64
+  }
+}

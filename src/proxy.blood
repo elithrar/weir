@@ -26,7 +26,7 @@ pub fn interceptors_fingerprint(loaded: Map<str, weir.config.LoadedInterceptor>)
     let buf: str = ""
     for k in sorted {
         if loaded.get_view(k) is .Some(li) {
-            buf.push("${k}:${li.code_sha256}:${li.manifest_sha256};")
+            buf.push("${k}:${li.code_sha256}:${li.wasm_sha256}:${li.manifest_sha256};")
         }
     }
     weir.config.sha256_hex(buf)
@@ -244,10 +244,11 @@ priv fn build_hot_reload_state(
 
 /// Performs lock-free disk reload/validation and atomically swaps the active `Shared<GatewayState>`
 /// pointer under the slot mutex, wiping old JWT keys once the final reference drops.
+/// Returns `true` when a new state generation was installed.
 pub fn try_hot_reload_slot(
     slot: std.sync.Shared<std.sync.Mutex<std.sync.Shared<GatewayState>>>,
     m: weir.telemetry.WeirMetrics,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let snap = acquire_snapshot(slot)
     let next_opt = std.sync.Shared.with<GatewayState, Option<GatewayState>>(snap) { st =>
         build_hot_reload_state(st, m)
@@ -260,7 +261,9 @@ pub fn try_hot_reload_slot(
         }
         release_shared_state(move prev_snap)
         std.sys.Stdio.eprintln("[weir] hot-reloaded config, interceptors, and file secrets cleanly")
+        return true
     }
+    false
 }
 
 /// Main HTTP request handler for Weir inference proxy, pass-through, and observability endpoints.
@@ -397,7 +400,7 @@ pub fn handle_request(
             }
             let t0 = std.perf.now_ns()
             let auth_res: Option<weir.workerd.AuthDispatchResponse> = try {
-                .Some(weir.workerd.dispatch_auth(cfg.server.workerd_addr, state.ipc_token, auth_req, m)?)
+                .Some(weir.workerd.dispatch_auth(cfg.server.workerd_addr, state.ipc_token, auth_req, state.interceptors, m)?)
             } catch {
                 http.ClientError.Request { kind, .. } => {
                     std.sys.Stdio.eprintln("[weir] auth dispatch client request error: ${std.text.show(kind)}")
@@ -508,7 +511,7 @@ pub fn handle_request(
             }
             let t0 = std.perf.now_ns()
             let pre_res: Option<weir.workerd.PreDispatchResponse> = try {
-                .Some(weir.workerd.dispatch_pre(cfg.server.workerd_addr, state.ipc_token, pre_req, m)?)
+                .Some(weir.workerd.dispatch_pre(cfg.server.workerd_addr, state.ipc_token, pre_req, state.interceptors, m)?)
             } catch {
                 http.ClientError.Request { .. } => {
                     std.sys.Stdio.eprintln("[weir] pre dispatch client request error")
@@ -723,7 +726,7 @@ pub fn handle_request(
             }
             let pt0 = std.perf.now_ns()
             let post_res: Option<weir.workerd.PostStreamDispatchResponse> = try {
-                .Some(weir.workerd.dispatch_post_stream(cfg.server.workerd_addr, state.ipc_token, post_req, target.upstream_name, m)?)
+                .Some(weir.workerd.dispatch_post_stream(cfg.server.workerd_addr, state.ipc_token, post_req, target.upstream_name, state.interceptors, m)?)
             } catch {
                 http.ClientError.Request { .. } => {
                     std.sys.Stdio.eprintln("[weir] post dispatch client request error")

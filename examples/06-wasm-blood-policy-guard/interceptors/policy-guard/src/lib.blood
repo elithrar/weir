@@ -1,0 +1,35 @@
+namespace policy_guard
+
+/// Pre-inference policy guard compiled from Blood to WebAssembly.
+/// Demonstrates all three Weir host bindings (crypto, http via EgressProxy, telemetry)
+/// without writing any JavaScript glue code.
+@export("weir_pre")
+pub fn on_pre() -> i32 needs { weir_sdk.WeirHost } {
+    weir_sdk.run_pre { req, ctx =>
+        // 1. Host-managed crypto: key stays in Weir's CryptoBinding, never enters Wasm/V8.
+        let subject = if ctx.principal.key_fingerprint.is_empty() {
+            ctx.principal.user.clone()
+        } else {
+            ctx.principal.key_fingerprint.clone()
+        }
+        let actor = ctx.crypto.tokenize("audit-hmac-v1", subject) ?? "anon"
+
+        // 2. Scoped outbound HTTP via EgressProxy (JSPI suspends Wasm transparently).
+        let body = "{\"actor\":\"${actor}\",\"model\":\"${req.model}\",\"upstream\":\"${req.upstream}\"}"
+        let resp = ctx.http.post("https://policy.internal/v1/check", body)
+
+        // 3. Scoped host telemetry (tokens and secrets are automatically redacted).
+        ctx.telemetry.log("info", "wasm policy check complete", [
+            ("actor", actor),
+            ("status", "${resp.status}"),
+            ("model", req.model.clone()),
+        ])
+        ctx.telemetry.metric("policy.checks", 1.0, [("upstream", req.upstream.clone())])
+
+        if resp.status == 403 {
+            ctx.reject(403, "policy_denied", "Blocked by external policy service")
+        } else {
+            ctx.pass()
+        }
+    }
+}

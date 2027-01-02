@@ -4,21 +4,23 @@ Concise working guide for coding agents modifying **Weir** (`github.com/elithrar
 
 ## Architecture & Layout
 
-- `src/` — Blood (`blood` v0.0.30+) gateway core: ingress, TLS/AWS-LC, JSONC parsing/validation (`jsonc.blood`, `config.blood`), 3-tier auth & cryptographic JWT verification (`auth.blood`), rule matching (`rules.blood`), zero-loss / IR protocol translation (`ir.blood`, `proxy.blood`), OTel/Prometheus histograms (`telemetry.blood`), and `workerd` IPC/supervision (`workerd.blood`, `main.blood`).
-- `workerd/` — Local `workerd` Dispatcher (`dispatcher.js`) and `@weir/sdk` (`sdk/index.js`, `sdk/index.d.ts`, `sdk/package.json`; types also published at `https://weir.questionable.services/types/weir-sdk.d.ts`). Uses `WorkerLoader` (`env.LOADER.get(cacheKey, ...)`) to run hot-reloadable JS/TS interceptors in isolated V8 isolates.
+- `src/` — Blood (`blood` v0.0.30+) gateway core: ingress, TLS/AWS-LC, JSONC parsing/validation (`jsonc.blood`, `config.blood`), load-time Wasm binary/Memory-section validator (`wasm.blood`), 3-tier auth & cryptographic JWT verification (`auth.blood`), rule matching (`rules.blood`), zero-loss / IR protocol translation (`ir.blood`, `proxy.blood`), OTel/Prometheus histograms (`telemetry.blood`), and `workerd` IPC/supervision (`workerd.blood`, `main.blood`).
+- `sdk/blood/` — Zero-`Unsafe` sibling Blood Wasm SDK (`weir_sdk`) mirroring `@weir/sdk` for compiling pure `.wasm` interceptors (`entry: "hook.wasm"`) via pull-input/push-result + caller-allocated JSPI host imports.
+- `workerd/` — Local `workerd` Dispatcher (`dispatcher.js`) and `@weir/sdk` (`sdk/index.js`, `sdk/index.d.ts`, `sdk/package.json`; types also published at `https://weir.questionable.services/types/weir-sdk.d.ts`). Uses `WorkerLoader` (`env.LOADER.get` / `env.LOADER.load`) to run hot-reloadable JS/TS and pure/hybrid Wasm interceptors in isolated V8 isolates.
 - `examples/*` — Self-contained examples; each directory must stay isolated with its own `weir.jsonc`, `interceptors/`, and `README.md`.
 - `schemas/` — JSON Schema (Draft 2020-12) definitions for `weir.jsonc` (`schemas/weir.schema.json`) and interceptor manifests (`schemas/manifest.schema.json`), also published at `https://weir.questionable.services/schemas/`.
 - `docs/` — Single-page static Astro site styled with vendored `elithrar/oscilloscope` (`docs/vendor/oscilloscope/`), deployed to Cloudflare Workers Static Assets (`weir-docs` → `weir.questionable.services`).
-- `scripts/e2e_test.mjs` — End-to-end test booting compiled `bin/weir serve` + supervised `workerd` against local mock OpenAI, Anthropic, and OLAP servers.
+- `scripts/e2e_test.mjs` & `scripts/wasm_e2e_test.mjs` — End-to-end tests booting compiled `bin/weir serve` + supervised `workerd` against local mock OpenAI, Anthropic, policy, and OLAP servers (including compiled Blood → Wasm hooks and adversarial memory-bridge/egress tests).
 
 ## Build, Check & Test
 
 ```sh
 blood check
-blood test
+blood test --guard
 blood build --dev -o bin/weir
 for cfg in examples/*/weir.jsonc; do ./bin/weir check --config "$cfg"; done
 node scripts/e2e_test.mjs
+node scripts/wasm_e2e_test.mjs
 ```
 
 Blood gotchas:
@@ -47,7 +49,8 @@ Blood gotchas:
 
 ## Interceptors & Capabilities
 
-- Each interceptor lives in `interceptors/<name>/` with an entry module (`index.js` / TS) and `manifest.jsonc` (`manifest.name` must match the directory name; symlinks are rejected).
+- Each interceptor lives in `interceptors/<name>/` with an entry module (`index.js` / TS or compiled `hook.wasm`) and `manifest.jsonc` (`manifest.name` must match the directory name; symlinks are rejected).
+- **Wasm interceptors**: Pure mode (`entry: "hook.wasm"`) auto-generates a JSPI wrapper inside the Dynamic Worker with a fresh per-invocation `WebAssembly.Instance`, pull-input/push-result + caller-allocated host imports (`sdk/blood`), and streaming `-ENOBUFS` response caps. Hybrid mode (`entry: "index.js"` + `wasm: "helper.wasm"`) mounts the `.wasm` alongside user JS (use `withWasmInstance` from `@weir/sdk`). Both modes validate Wasm binaries and Memory sections at load time (`src/wasm.blood`) and on `POST /bundles` (`workerd/dispatcher.js`); `/dispatch/*` sends `wasm_sha256` only.
 - **Inline vs. Tap**:
   - `inline` (`auth`, `pre`, `post`): synchronous, budgeted (`timeout_ms`, `server.inline_budget_ms`), `fail_closed` or `fail_open`. Streaming `post` uses a sliding holdback window (`stream.holdback_bytes`, e.g. 64B) to catch patterns split across SSE chunks.
   - `tap` (`auth`, `pre`, `post`): read-only, detached via `ctx.waitUntil()`, 0 ms TTFT impact.

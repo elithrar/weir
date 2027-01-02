@@ -1,0 +1,696 @@
+namespace weir_sdk
+
+/// Maximum JSON envelope size pulled from the Weir host into Wasm (12 MiB).
+pub const MAX_INPUT_BYTES: u64 = 12 * 1024 * 1024
+
+/// Default caller-allocated buffer size for `ctx.http.*` JSON response envelopes (64 KiB).
+pub const DEFAULT_HTTP_BUFFER_BYTES: u64 = 65536
+
+/// Negative POSIX-style error codes returned by Weir JSPI host imports.
+pub const ERR_PERM: i32 = -1
+pub const ERR_ACCES: i32 = -13
+pub const ERR_INVAL: i32 = -22
+pub const ERR_NOBUFS: i32 = -105
+
+/// Structured error returned by `try_*` host capability calls.
+@derive(Copy, Eq, Show)
+pub enum HostError {
+    AccessDenied,
+    InvalidInput,
+    BufferTooSmall,
+    HostFailure { code: i32 },
+}
+
+priv fn host_error_from_code(code: i32) -> HostError {
+    if code == ERR_ACCES {
+        HostError.AccessDenied
+    } else if code == ERR_INVAL {
+        HostError.InvalidInput
+    } else if code == ERR_NOBUFS {
+        HostError.BufferTooSmall
+    } else {
+        HostError.HostFailure { code }
+    }
+}
+
+/// Host imports supplied by Weir's auto-generated JSPI wrapper inside the Dynamic Worker isolate.
+/// All host imports operate on caller-allocated Blood slices (`[u8]` / `mut [u8]`) so the host
+/// never calls `blood_alloc`/`blood_free` or re-enters Wasm while suspended.
+pub extern service WeirHost {
+    fn weir_input_len() -> i32 = "weir_input_len"
+    fn weir_get_input(mut out: [u8]) -> i32 = "weir_get_input"
+    fn weir_set_result(data: [u8]) -> i32 = "weir_set_result"
+    fn weir_telemetry_log(req: [u8]) -> i32 = "weir_telemetry_log"
+    fn weir_telemetry_metric(req: [u8]) -> i32 = "weir_telemetry_metric"
+    fn weir_telemetry_set_attr(req: [u8]) -> i32 = "weir_telemetry_set_attr"
+    fn weir_crypto_hmac(req: [u8], mut out: [u8]) -> i32 = "weir_crypto_hmac"
+    fn weir_crypto_verify(req: [u8]) -> i32 = "weir_crypto_verify"
+    fn weir_crypto_tokenize(req: [u8], mut out: [u8]) -> i32 = "weir_crypto_tokenize"
+    fn weir_http_fetch(req: [u8], mut out: [u8]) -> i32 = "weir_http_fetch"
+}
+
+// --- Canonical data models (1-to-1 parity with @weir/sdk TypeScript definitions) ---
+
+/// Resolved caller identity attached to pre/post stages and auth baselines.
+@derive(std.Json, Eq, Show)
+pub struct Principal {
+    pub user: str = "anonymous"
+    pub groups: Vec<str> = []
+    pub key_fingerprint: str = ""
+    pub auth_source: str = "passthrough"
+    pub upstream_user_hash: str = ""
+}
+
+/// Input payload delivered to `run_auth`.
+@derive(std.Json, Eq, Show)
+pub struct AuthRequest {
+    pub route: str = ""
+    pub upstream: str = ""
+    pub key_fingerprint: str = ""
+    pub admission_token: str = ""
+    pub authorization_header: str = ""
+    pub baseline: Principal = Principal {}
+}
+
+/// Normalized request projection delivered to `run_pre`.
+@derive(std.Json, Eq, Show)
+pub struct CanonicalRequest {
+    pub route: str = ""
+    pub upstream: str = ""
+    pub protocol: str = "openai_responses"
+    pub model: str = ""
+    pub stream: bool = false
+    pub input_text: str = ""
+    pub raw_body: str = ""
+}
+
+/// Normalized SSE/JSON event delivered to `run_post`.
+@derive(std.Json, Eq, Show)
+pub struct CanonicalEvent {
+    pub event_type: str = "text_delta"
+    pub delta: str = ""
+    pub raw_sse: str = ""
+    pub input_tokens: u64 = 0
+    pub output_tokens: u64 = 0
+}
+
+// --- Stage decisions ---
+
+/// Patch applied by `ctx.allow(patch)` in an `auth` stage hook.
+@derive(std.Json, Eq, Show)
+pub struct AuthAllowPatch {
+    pub user: str = ""
+    pub groups: Option<Vec<str>> = .None
+    pub upstream_auth_header: str = ""
+    pub upstream_auth_value: str = ""
+}
+
+/// Decision returned by `run_auth`.
+@derive(std.Json, Eq, Show)
+pub struct AuthDecision {
+    pub decision: str = "abstain"
+    pub status: u16 = 403
+    pub reason: str = ""
+    pub user: str = ""
+    pub groups: Option<Vec<str>> = .None
+    pub upstream_auth_header: str = ""
+    pub upstream_auth_value: str = ""
+}
+
+/// Patch applied by `ctx.mutate(patch)` in a `pre` stage hook.
+@derive(std.Json, Eq, Show)
+pub struct PreMutatePatch {
+    pub input_text: Option<str> = .None
+    pub raw_body: Option<str> = .None
+}
+
+/// Decision returned by `run_pre`.
+@derive(std.Json, Eq, Show)
+pub struct PreDecision {
+    pub action: str = "pass"
+    pub status: u16 = 403
+    pub code: str = ""
+    pub message: str = ""
+    pub input_text: Option<str> = .None
+    pub raw_body: Option<str> = .None
+}
+
+/// Decision returned by `run_post`.
+@derive(std.Json, Eq, Show)
+pub struct PostDecision {
+    pub mutated: bool = false
+    pub aborted: bool = false
+    pub abort_status: u16 = 451
+    pub abort_code: str = ""
+    pub abort_message: str = ""
+    pub events: Vec<CanonicalEvent> = []
+}
+
+// --- Host capability clients ---
+
+@derive(std.Json)
+priv struct LogPayload {
+    level: str
+    message: str
+    fields: Map<str, str>
+}
+
+@derive(std.Json)
+priv struct MetricPayload {
+    name: str
+    value: f64
+    labels: Map<str, str>
+}
+
+@derive(std.Json)
+priv struct AttrPayload {
+    key: str
+    value: str
+}
+
+@derive(std.Json)
+priv struct HmacPayload {
+    key_ref: str
+    input: str
+}
+
+@derive(std.Json)
+priv struct VerifyPayload {
+    key_ref: str
+    input: str
+    expected_hex: str
+}
+
+@derive(std.Json)
+priv struct TokenizePayload {
+    key_ref: str
+    value: str
+}
+
+/// Outbound HTTP request sent through Weir's `EgressProxy` via JSPI.
+@derive(std.Json, Eq, Show)
+pub struct HttpRequest {
+    pub method: str = "GET"
+    pub url: str
+    pub headers: Map<str, str> = Map.new()
+    pub body: str = ""
+}
+
+/// Response returned from `ctx.http.*` (status `0` and `ok == false` indicate a host/capability error).
+@derive(std.Json, Eq, Show)
+pub struct HttpResponse {
+    pub ok: bool = false
+    pub status: u16 = 0
+    pub body: str = ""
+    pub error_code: i32 = 0
+}
+
+@derive(std.Json)
+priv struct WireHttpResponse {
+    status: u16 = 0
+    body: str = ""
+}
+
+priv fn pairs_to_map(pairs: Vec<(str, str)>) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    for (k, v) in pairs {
+        m.insert(k.clone(), v.clone())
+    }
+    m
+}
+
+priv fn zero_vec(len: u64) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.with_capacity(len)
+    let i: u64 = 0
+    while i < len {
+        buf.push(0u8)
+        i += 1
+    }
+    buf
+}
+
+/// Scoped host telemetry client (`ctx.telemetry`). Automatically scrubs tokens and secrets.
+@derive(Copy)
+pub struct TelemetryClient {}
+
+pub fn TelemetryClient.log(_self: TelemetryClient, level: str, message: str, fields: Vec<(str, str)>) needs { WeirHost } {
+    let payload = LogPayload {
+        level: level.clone(),
+        message: message.clone(),
+        fields: pairs_to_map(fields),
+    }
+    let raw = std.json.encode<LogPayload>(payload)
+    let _ = WeirHost.weir_telemetry_log(std.bytes.of_str(raw).view_of())
+}
+
+pub fn TelemetryClient.metric(_self: TelemetryClient, name: str, value: f64, labels: Vec<(str, str)>) needs { WeirHost } {
+    let payload = MetricPayload {
+        name: name.clone(),
+        value,
+        labels: pairs_to_map(labels),
+    }
+    let raw = std.json.encode<MetricPayload>(payload)
+    let _ = WeirHost.weir_telemetry_metric(std.bytes.of_str(raw).view_of())
+}
+
+pub fn TelemetryClient.set_attr(_self: TelemetryClient, key: str, value: str) needs { WeirHost } {
+    let payload = AttrPayload {
+        key: key.clone(),
+        value: value.clone(),
+    }
+    let raw = std.json.encode<AttrPayload>(payload)
+    let _ = WeirHost.weir_telemetry_set_attr(std.bytes.of_str(raw).view_of())
+}
+
+/// Host-managed keyed crypto client (`ctx.crypto`). Raw key material never enters Wasm or V8.
+@derive(Copy)
+pub struct CryptoClient {}
+
+/// Computes domain-separated HMAC-SHA256 (`weir:hmac:v1:`) as 64 lowercase hex chars.
+pub fn CryptoClient.try_hmac_sha256(_self: CryptoClient, key_ref: str, input: str) -> Result<str, HostError> needs { WeirHost } {
+    let payload = HmacPayload { key_ref: key_ref.clone(), input: input.clone() }
+    let raw = std.json.encode<HmacPayload>(payload)
+    let out = zero_vec(128)
+    let n = WeirHost.weir_crypto_hmac(std.bytes.of_str(raw).view_of(), mut out)
+    if n < 0 {
+        return .Err(host_error_from_code(n))
+    }
+    let written = n.to_u64()
+    if written > out.len() {
+        return .Err(HostError.BufferTooSmall)
+    }
+    let text = std.text.from_utf8_slice(out.view_of()[0..written]) catch {
+        std.Malformed { .. } => return .Err(HostError.InvalidInput)
+    }
+    .Ok(move text)
+}
+
+pub fn CryptoClient.hmac_sha256(c: CryptoClient, key_ref: str, input: str) -> Option<str> needs { WeirHost } {
+    c.try_hmac_sha256(key_ref, input).ok()
+}
+
+/// Constant-time verification of a hex HMAC-SHA256 digest via host `CryptoBinding`.
+pub fn CryptoClient.try_verify_hmac(_c: CryptoClient, key_ref: str, input: str, expected_hex: str) -> Result<bool, HostError> needs { WeirHost } {
+    let payload = VerifyPayload {
+        key_ref: key_ref.clone(),
+        input: input.clone(),
+        expected_hex: expected_hex.clone(),
+    }
+    let raw = std.json.encode<VerifyPayload>(payload)
+    let rc = WeirHost.weir_crypto_verify(std.bytes.of_str(raw).view_of())
+    if rc == 1 {
+        .Ok(true)
+    } else if rc == 0 {
+        .Ok(false)
+    } else {
+        .Err(host_error_from_code(rc))
+    }
+}
+
+pub fn CryptoClient.verify_hmac(c: CryptoClient, key_ref: str, input: str, expected_hex: str) -> bool needs { WeirHost } {
+    c.try_verify_hmac(key_ref, input, expected_hex).ok() ?? false
+}
+
+/// Derives a domain-separated 128-bit pseudonymous token (`tok_` + 32 hex chars).
+pub fn CryptoClient.try_tokenize(_c: CryptoClient, key_ref: str, value: str) -> Result<str, HostError> needs { WeirHost } {
+    let payload = TokenizePayload { key_ref: key_ref.clone(), value: value.clone() }
+    let raw = std.json.encode<TokenizePayload>(payload)
+    let out = zero_vec(128)
+    let n = WeirHost.weir_crypto_tokenize(std.bytes.of_str(raw).view_of(), mut out)
+    if n < 0 {
+        return .Err(host_error_from_code(n))
+    }
+    let written = n.to_u64()
+    if written > out.len() {
+        return .Err(HostError.BufferTooSmall)
+    }
+    let text = std.text.from_utf8_slice(out.view_of()[0..written]) catch {
+        std.Malformed { .. } => return .Err(HostError.InvalidInput)
+    }
+    .Ok(move text)
+}
+
+pub fn CryptoClient.tokenize(c: CryptoClient, key_ref: str, value: str) -> Option<str> needs { WeirHost } {
+    c.try_tokenize(key_ref, value).ok()
+}
+
+/// Scoped outbound HTTP client (`ctx.http`). Every request traverses `EgressProxy`.
+@derive(Copy)
+pub struct HttpClient {}
+
+/// Performs an outbound HTTP request with an explicit caller-allocated response cap in bytes.
+/// Returns `Err(HostError.BufferTooSmall)` (`-ENOBUFS`) if the upstream response exceeds `max_response_bytes`.
+pub fn HttpClient.fetch_capped(_h: HttpClient, req: HttpRequest, max_response_bytes: u64) -> Result<HttpResponse, HostError> needs { WeirHost } {
+    if max_response_bytes == 0 {
+        return .Err(HostError.InvalidInput)
+    }
+    let raw = std.json.encode<HttpRequest>(req)
+    let out = zero_vec(max_response_bytes)
+    let n = WeirHost.weir_http_fetch(std.bytes.of_str(raw).view_of(), mut out)
+    if n < 0 {
+        return .Err(host_error_from_code(n))
+    }
+    let written = n.to_u64()
+    if written > out.len() {
+        return .Err(HostError.BufferTooSmall)
+    }
+    let text = std.text.from_utf8_slice(out.view_of()[0..written]) catch {
+        std.Malformed { .. } => return .Err(HostError.InvalidInput)
+    }
+    let wire = std.json.decode<WireHttpResponse>(text) catch {
+        std.json.Bad { .. } => return .Err(HostError.InvalidInput)
+    }
+    .Ok(HttpResponse {
+        ok: wire.status >= 200 && wire.status < 300,
+        status: wire.status,
+        body: move wire.body,
+        error_code: 0,
+    })
+}
+
+pub fn HttpClient.try_fetch(h: HttpClient, req: HttpRequest) -> Result<HttpResponse, HostError> needs { WeirHost } {
+    h.fetch_capped(req, DEFAULT_HTTP_BUFFER_BYTES)
+}
+
+priv fn host_error_code(err: HostError) -> i32 {
+    match err {
+        HostError.AccessDenied => ERR_ACCES
+        HostError.InvalidInput => ERR_INVAL
+        HostError.BufferTooSmall => ERR_NOBUFS
+        HostError.HostFailure { code } => code
+    }
+}
+
+pub fn HttpClient.fetch(h: HttpClient, req: HttpRequest) -> HttpResponse needs { WeirHost } {
+    let res = h.try_fetch(req)
+    match move res {
+        .Ok(resp) => move resp
+        .Err(err) => HttpResponse { error_code: host_error_code(err) }
+    }
+}
+
+pub fn HttpClient.get(h: HttpClient, url: str) -> HttpResponse needs { WeirHost } {
+    h.fetch(HttpRequest { method: "GET", url: url.clone() })
+}
+
+pub fn HttpClient.post(h: HttpClient, url: str, body: str) -> HttpResponse needs { WeirHost } {
+    let headers: Map<str, str> = Map.new()
+    headers.insert("content-type", "application/json")
+    h.fetch(HttpRequest {
+        method: "POST",
+        url: url.clone(),
+        headers: move headers,
+        body: body.clone(),
+    })
+}
+
+// --- Stage Contexts ---
+
+@derive(Copy)
+pub struct AuthContext {
+    pub telemetry: TelemetryClient = TelemetryClient {}
+    pub crypto: CryptoClient = CryptoClient {}
+    pub http: HttpClient = HttpClient {}
+}
+
+pub fn AuthContext.allow(_self: AuthContext, patch: AuthAllowPatch) -> AuthDecision {
+    AuthDecision {
+        decision: "allow",
+        status: 200,
+        reason: "",
+        user: patch.user.clone(),
+        groups: patch.groups.clone(),
+        upstream_auth_header: patch.upstream_auth_header.clone(),
+        upstream_auth_value: patch.upstream_auth_value.clone(),
+    }
+}
+
+pub fn AuthContext.deny(_self: AuthContext, status: u16, reason: str) -> AuthDecision {
+    AuthDecision {
+        decision: "reject",
+        status,
+        reason: reason.clone(),
+    }
+}
+
+pub fn AuthContext.abstain(_self: AuthContext) -> AuthDecision {
+    AuthDecision { decision: "abstain" }
+}
+
+pub struct PreContext {
+    pub principal: Principal = Principal {}
+    pub telemetry: TelemetryClient = TelemetryClient {}
+    pub crypto: CryptoClient = CryptoClient {}
+    pub http: HttpClient = HttpClient {}
+}
+
+pub fn PreContext.pass(_self: PreContext) -> PreDecision {
+    PreDecision { action: "pass" }
+}
+
+pub fn PreContext.mutate(_self: PreContext, patch: PreMutatePatch) -> PreDecision {
+    PreDecision {
+        action: "mutate",
+        status: 200,
+        input_text: patch.input_text.clone(),
+        raw_body: patch.raw_body.clone(),
+    }
+}
+
+pub fn PreContext.mutate_input(_self: PreContext, text: str) -> PreDecision {
+    PreDecision {
+        action: "mutate",
+        status: 200,
+        input_text: .Some(text.clone()),
+    }
+}
+
+pub fn PreContext.reject(_self: PreContext, status: u16, code: str, message: str) -> PreDecision {
+    PreDecision {
+        action: "reject",
+        status,
+        code: code.clone(),
+        message: message.clone(),
+    }
+}
+
+pub struct PostContext {
+    pub principal: Principal = Principal {}
+    pub upstream: str = ""
+    pub model: str = ""
+    pub holdback_bytes: u64 = 0
+    pub telemetry: TelemetryClient = TelemetryClient {}
+    pub crypto: CryptoClient = CryptoClient {}
+    pub http: HttpClient = HttpClient {}
+}
+
+pub fn PostContext.pass(_self: PostContext, events: Vec<CanonicalEvent>) -> PostDecision {
+    PostDecision {
+        mutated: false,
+        aborted: false,
+        events: events.clone(),
+    }
+}
+
+pub fn PostContext.mutated(_self: PostContext, events: Vec<CanonicalEvent>) -> PostDecision {
+    PostDecision {
+        mutated: true,
+        aborted: false,
+        events: events.clone(),
+    }
+}
+
+pub fn PostContext.abort(_self: PostContext, status: u16, code: str, message: str) -> PostDecision {
+    PostDecision {
+        mutated: false,
+        aborted: true,
+        abort_status: status,
+        abort_code: code.clone(),
+        abort_message: message.clone(),
+        events: [],
+    }
+}
+
+// --- Streaming lookahead helper (parity with @weir/sdk transformTextStream) ---
+
+/// Runs a cross-chunk streaming transform with a sliding `holdback_bytes` lookahead window
+/// so patterns spanning SSE token boundaries are rewritten cleanly.
+/// Slices strictly on UTF-8 character boundaries so multibyte text is never split mid-codepoint.
+pub fn transform_text_stream(
+    events: Vec<CanonicalEvent>,
+    holdback_bytes: u64,
+    transform: |str| -> str,
+) -> PostDecision {
+    let holdback: str = ""
+    let mutated: bool = false
+    let out: Vec<CanonicalEvent> = []
+
+    for ev in events {
+        if ev.event_type != "text_delta" {
+            if !holdback.is_empty() && (ev.event_type == "done" || ev.event_type == "usage") {
+                let final_chunk = transform(holdback.clone())
+                if final_chunk != holdback {
+                    mutated = true
+                }
+                out.push(CanonicalEvent {
+                    event_type: "text_delta",
+                    delta: move final_chunk,
+                })
+                holdback = ""
+            }
+            out.push(ev.clone())
+            continue
+        }
+
+        let combined = "${holdback}${ev.delta}"
+        if combined.len() > holdback_bytes {
+            let split_at = utf8_floor_boundary(combined, combined.len() - holdback_bytes)
+            if split_at > 0 {
+                let safe_slice = combined[0..split_at].clone()
+                let rewritten = transform(safe_slice.clone())
+                if rewritten != safe_slice {
+                    mutated = true
+                }
+                let keep_raw = if rewritten == ev.delta && holdback.is_empty() {
+                    ev.raw_sse.clone()
+                } else {
+                    ""
+                }
+                out.push(CanonicalEvent {
+                    event_type: "text_delta",
+                    delta: move rewritten,
+                    raw_sse: move keep_raw,
+                })
+                holdback = combined[split_at..combined.len()].clone()
+            } else {
+                holdback = move combined
+            }
+        } else {
+            holdback = move combined
+        }
+    }
+
+    if !holdback.is_empty() {
+        let tail = transform(holdback.clone())
+        if tail != holdback {
+            mutated = true
+        }
+        out.push(CanonicalEvent {
+            event_type: "text_delta",
+            delta: move tail,
+        })
+    }
+
+    PostDecision {
+        mutated,
+        aborted: false,
+        events: move out,
+    }
+}
+
+/// Steps backward from `idx` to the nearest valid UTF-8 leading-byte boundary.
+priv fn utf8_floor_boundary(s: str, idx: u64) -> u64 {
+    if idx >= s.len() {
+        return s.len()
+    }
+    let i = idx
+    while i > 0 && (s.byte(i) & 0xc0u8) == 0x80u8 {
+        i -= 1
+    }
+    i
+}
+
+// --- Stage envelopes & zero-unsafe runners ---
+
+@derive(std.Json)
+priv struct PreEnvelope {
+    request: CanonicalRequest = CanonicalRequest {}
+    principal: Principal = Principal {}
+}
+
+@derive(std.Json)
+priv struct PostEnvelope {
+    events: Vec<CanonicalEvent> = []
+    principal: Principal = Principal {}
+    upstream: str = ""
+    model: str = ""
+    holdback_bytes: u64 = 0
+}
+
+priv fn pull_input_json() -> Result<str, i32> needs { WeirHost } {
+    let raw_len = WeirHost.weir_input_len()
+    if raw_len < 0 {
+        return .Err(raw_len)
+    }
+    let len = raw_len.to_u64()
+    if len > MAX_INPUT_BYTES {
+        return .Err(ERR_NOBUFS)
+    }
+    if len == 0 {
+        return .Ok("")
+    }
+    let buf = zero_vec(len)
+    let got = WeirHost.weir_get_input(mut buf)
+    if got < 0 {
+        return .Err(got)
+    }
+    let written = got.to_u64()
+    if written > buf.len() {
+        return .Err(ERR_INVAL)
+    }
+    let text = std.text.from_utf8_slice(buf.view_of()[0..written]) catch {
+        std.Malformed { .. } => return .Err(ERR_INVAL)
+    }
+    .Ok(move text)
+}
+
+priv fn push_result_json(json: str) -> i32 needs { WeirHost } {
+    WeirHost.weir_set_result(std.bytes.of_str(json).view_of())
+}
+
+/// Runs an `auth` stage hook inside `@export("weir_auth")`.
+pub fn run_auth(handler: |AuthRequest, AuthContext| -> AuthDecision) -> i32 needs { WeirHost } {
+    let raw = match pull_input_json() {
+        .Ok(s) => s
+        .Err(code) => return code
+    }
+    let req = std.json.decode<AuthRequest>(raw) catch {
+        std.json.Bad { .. } => return ERR_INVAL
+    }
+    let ctx = AuthContext {}
+    let decision = handler(req, ctx)
+    push_result_json(std.json.encode<AuthDecision>(decision))
+}
+
+/// Runs a `pre` stage hook inside `@export("weir_pre")`.
+pub fn run_pre(handler: |CanonicalRequest, PreContext| -> PreDecision) -> i32 needs { WeirHost } {
+    let raw = match pull_input_json() {
+        .Ok(s) => s
+        .Err(code) => return code
+    }
+    let env = std.json.decode<PreEnvelope>(raw) catch {
+        std.json.Bad { .. } => return ERR_INVAL
+    }
+    let ctx = PreContext { principal: move env.principal }
+    let decision = handler(env.request, ctx)
+    push_result_json(std.json.encode<PreDecision>(decision))
+}
+
+/// Runs a `post` stage hook inside `@export("weir_post")`.
+pub fn run_post(handler: |Vec<CanonicalEvent>, PostContext| -> PostDecision) -> i32 needs { WeirHost } {
+    let raw = match pull_input_json() {
+        .Ok(s) => s
+        .Err(code) => return code
+    }
+    let env = std.json.decode<PostEnvelope>(raw) catch {
+        std.json.Bad { .. } => return ERR_INVAL
+    }
+    let ctx = PostContext {
+        principal: move env.principal,
+        upstream: move env.upstream,
+        model: move env.model,
+        holdback_bytes: env.holdback_bytes,
+    }
+    let decision = handler(env.events, ctx)
+    push_result_json(std.json.encode<PostDecision>(decision))
+}

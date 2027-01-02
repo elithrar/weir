@@ -20,8 +20,14 @@
       "type": "string",
       "default": "index.js",
       "minLength": 1,
-      "pattern": "^(?!/)(?!.*\\.\\.).+$",
-      "description": "Relative path to the interceptor entry module inside its directory (no leading '/' or '..')."
+      "pattern": "^(?!/)(?!.*\\.\\.)(?!.*\\\\).+\\.(js|wasm)$",
+      "description": "Relative path to the interceptor entry module ('.js' or '.wasm') inside its directory."
+    },
+    "wasm": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!/)(?!.*\\.\\.)(?!.*\\\\).+\\.wasm$",
+      "description": "Optional relative path to a sibling WebAssembly module mounted alongside a '.js' entry (hybrid mode). Cannot be set when 'entry' ends with '.wasm'."
     },
     "stages": {
       "type": "array",
@@ -38,6 +44,13 @@
     },
     "limits": {
       "$ref": "#/$defs/ManifestLimits"
+    }
+  },
+  "not": {
+    "required": ["entry", "wasm"],
+    "properties": {
+      "entry": { "pattern": "\\.wasm$" },
+      "wasm": { "minLength": 1 }
     }
   },
   "$defs": {
@@ -223,6 +236,13 @@
           "minimum": 1,
           "default": 10,
           "description": "CPU time threshold in milliseconds that triggers a telemetry warning."
+        },
+        "max_wasm_memory_pages": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 512,
+          "default": 256,
+          "description": "Maximum 64 KiB WebAssembly linear memory pages permitted at load and runtime (default 256 = 16 MiB, max 512 = 32 MiB)."
         }
       }
     }

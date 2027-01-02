@@ -1,0 +1,11 @@
+Package {
+    name: "policy_guard"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "weir_sdk", source: .Path { path: "../../../../sdk/blood" }, caps: [], allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["weir_*"]
+    }
+}

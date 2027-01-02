@@ -18,6 +18,8 @@ pub struct WireInterceptor {
     pub manifest_sha256: str
     pub secrets_sha256: str = ""
     pub code: str
+    pub wasm_sha256: str = ""
+    pub wasm_module_name: str = ""
     pub manifest: weir.config.InterceptorManifest
     pub host_secrets: Map<str, str> = Map.new()
     pub host_keys: Map<str, str> = Map.new()
@@ -272,6 +274,8 @@ pub fn resolve_wire_steps(
                 manifest_sha256: li.manifest_sha256.clone(),
                 secrets_sha256: if sec_fp.is_empty() { "" } else { weir.config.sha256_hex(sec_fp)[0..12].clone() },
                 code: li.code.clone(),
+                wasm_sha256: li.wasm_sha256.clone(),
+                wasm_module_name: li.wasm_module_name.clone(),
                 manifest: li.manifest.clone(),
                 host_secrets: move h_secrets,
                 host_keys: move h_keys,
@@ -318,17 +322,136 @@ priv fn with_ipc_auth(move req: http.ClientRequest, ipc_token: str) -> http.Clie
     }
 }
 
+priv fn with_safe_header(move req: http.ClientRequest, name: str, val: str) -> http.ClientRequest {
+    let fallback = req.clone()
+    req.with_header(name, val) catch {
+        _ => fallback
+    }
+}
+
+/// Uploads a validated `.wasm` binary bundle to `workerd` via authenticated `POST /bundles`.
+/// `dispatcher.js` re-verifies SHA-256, `\0asm` magic, and Memory-section limits before caching.
+pub fn upload_wasm_bundle(
+    workerd_addr: str,
+    ipc_token: str,
+    wasm_sha256: str,
+    wasm_bytes: [u8],
+) needs { http.Client } fails { http.ClientError, DispatchError } {
+    let body: Vec<u8> = Vec.with_capacity(wasm_bytes.len())
+    body.push_bytes(wasm_bytes)
+    let url = "http://${workerd_addr}/bundles"
+    // Attach headers BEFORE body so header helpers never clone the multi-MB Wasm payload.
+    let req = with_ipc_auth(
+        with_safe_header(
+            with_safe_header(
+                http.ClientRequest.post(url),
+                "content-type",
+                "application/wasm",
+            ),
+            "x-weir-wasm-sha256",
+            wasm_sha256,
+        ),
+        ipc_token,
+    ).with_bytes_body(move body)
+    let resp = http.Client.execute(req)?
+    if resp.status != 200 {
+        fail DispatchError { status: resp.status, message: "workerd IPC wasm bundle upload rejected" }
+    }
+}
+
+/// Proactively pushes all loaded `.wasm` bundles to `workerd` (best-effort; 428 self-heals on miss).
+pub fn sync_wasm_bundles(
+    workerd_addr: str,
+    ipc_token: str,
+    interceptors: Map<str, weir.config.LoadedInterceptor>,
+) needs { http.Client } {
+    if ipc_token.is_empty() {
+        return
+    }
+    let pushed: Vec<str> = []
+    let keys = interceptors.keys_view()
+    for k in keys {
+        if interceptors.get_view(k) is .Some(li) {
+            if !li.wasm_sha256.is_empty() && li.wasm_bytes.len() > 0 && !pushed.contains(li.wasm_sha256) {
+                let sha = li.wasm_sha256.clone()
+                let _ = (try upload_wasm_bundle(workerd_addr, ipc_token, sha, li.wasm_bytes.view_of())).ok()
+                pushed.push(move sha)
+            }
+        }
+    }
+}
+
+priv fn collect_step_wasm_refs(
+    inline_steps: Vec<WireInterceptor>,
+    tap_steps: Vec<WireInterceptor>,
+) -> Vec<(str, str)> {
+    let refs: Vec<(str, str)> = []
+    let seen: Vec<str> = []
+    for step in inline_steps {
+        if !step.wasm_sha256.is_empty() && !seen.contains(step.wasm_sha256) {
+            seen.push(step.wasm_sha256.clone())
+            refs.push((step.name.clone(), step.wasm_sha256.clone()))
+        }
+    }
+    for step in tap_steps {
+        if !step.wasm_sha256.is_empty() && !seen.contains(step.wasm_sha256) {
+            seen.push(step.wasm_sha256.clone())
+            refs.push((step.name.clone(), step.wasm_sha256.clone()))
+        }
+    }
+    refs
+}
+
+priv fn upload_wasm_refs(
+    workerd_addr: str,
+    ipc_token: str,
+    wasm_refs: Vec<(str, str)>,
+    interceptors: Map<str, weir.config.LoadedInterceptor>,
+) needs { http.Client } fails { http.ClientError, DispatchError } {
+    for (name, sha) in wasm_refs {
+        if interceptors.get_view(name) is .Some(li) {
+            if li.wasm_sha256 == sha && li.wasm_bytes.len() > 0 {
+                upload_wasm_bundle(workerd_addr, ipc_token, sha, li.wasm_bytes.view_of())?
+            }
+        }
+    }
+}
+
+/// Posts a pre-encoded JSON dispatch payload to `workerd`, attaching auth headers before the
+/// body (zero body clone on JS-only pipelines) and transparently uploading missing `.wasm`
+/// bundles + retrying once on `428 Precondition Required`.
+priv fn post_json_with_wasm_retry(
+    workerd_addr: str,
+    path: str,
+    ipc_token: str,
+    json_body: str,
+    wasm_refs: Vec<(str, str)>,
+    interceptors: Map<str, weir.config.LoadedInterceptor>,
+) -> http.ClientResponse needs { http.Client } fails { http.ClientError, DispatchError } {
+    let url = "http://${workerd_addr}${path}"
+    let req = with_ipc_auth(http.ClientRequest.post(url), ipc_token).with_json_body(json_body)
+    let resp = http.Client.execute(req)?
+    if resp.status == 428 && !wasm_refs.is_empty() {
+        upload_wasm_refs(workerd_addr, ipc_token, wasm_refs, interceptors)?
+        let retry_req = with_ipc_auth(http.ClientRequest.post(url), ipc_token).with_json_body(json_body)
+        return http.Client.execute(retry_req)?
+    }
+    resp
+}
+
 /// Calls `POST http://<workerd_addr>/dispatch/auth` with Bearer IPC auth and records built-in timings.
+/// Automatically uploads missing `.wasm` bundles and retries once on `428 Precondition Required`.
 pub fn dispatch_auth(
     workerd_addr: str,
     ipc_token: str,
     payload: AuthDispatchRequest,
+    interceptors: Map<str, weir.config.LoadedInterceptor>,
     m: weir.telemetry.WeirMetrics,
 ) -> AuthDispatchResponse needs { http.Client } fails { http.ClientError, std.json.Bad, DispatchError } {
     let t0 = std.perf.now_ns()
-    let url = "http://${workerd_addr}/dispatch/auth"
-    let req = with_ipc_auth(http.ClientRequest.post(url).with_json<AuthDispatchRequest>(payload), ipc_token)
-    let resp = http.Client.execute(req)?
+    let wasm_refs = collect_step_wasm_refs(payload.inline_steps, payload.tap_steps)
+    let json_body = std.json.encode<AuthDispatchRequest>(payload)
+    let resp = post_json_with_wasm_retry(workerd_addr, "/dispatch/auth", ipc_token, json_body, wasm_refs, interceptors)?
     let elapsed_ms = weir.telemetry.ns_to_ms(std.perf.now_ns() - t0)
     m.record_ipc("auth", elapsed_ms)
 
@@ -344,16 +467,18 @@ pub fn dispatch_auth(
 }
 
 /// Calls `POST http://<workerd_addr>/dispatch/pre` with Bearer IPC auth and records built-in timings.
+/// Automatically uploads missing `.wasm` bundles and retries once on `428 Precondition Required`.
 pub fn dispatch_pre(
     workerd_addr: str,
     ipc_token: str,
     payload: PreDispatchRequest,
+    interceptors: Map<str, weir.config.LoadedInterceptor>,
     m: weir.telemetry.WeirMetrics,
 ) -> PreDispatchResponse needs { http.Client } fails { http.ClientError, std.json.Bad, DispatchError } {
     let t0 = std.perf.now_ns()
-    let url = "http://${workerd_addr}/dispatch/pre"
-    let req = with_ipc_auth(http.ClientRequest.post(url).with_json<PreDispatchRequest>(payload), ipc_token)
-    let resp = http.Client.execute(req)?
+    let wasm_refs = collect_step_wasm_refs(payload.inline_steps, payload.tap_steps)
+    let json_body = std.json.encode<PreDispatchRequest>(payload)
+    let resp = post_json_with_wasm_retry(workerd_addr, "/dispatch/pre", ipc_token, json_body, wasm_refs, interceptors)?
     let elapsed_ms = weir.telemetry.ns_to_ms(std.perf.now_ns() - t0)
     m.record_ipc("pre", elapsed_ms)
 
@@ -369,17 +494,19 @@ pub fn dispatch_pre(
 }
 
 /// Calls `POST http://<workerd_addr>/dispatch/post-stream` with Bearer IPC auth and records timings.
+/// Automatically uploads missing `.wasm` bundles and retries once on `428 Precondition Required`.
 pub fn dispatch_post_stream(
     workerd_addr: str,
     ipc_token: str,
     payload: PostStreamDispatchRequest,
     upstream: str,
+    interceptors: Map<str, weir.config.LoadedInterceptor>,
     m: weir.telemetry.WeirMetrics,
 ) -> PostStreamDispatchResponse needs { http.Client } fails { http.ClientError, std.json.Bad, DispatchError } {
     let t0 = std.perf.now_ns()
-    let url = "http://${workerd_addr}/dispatch/post-stream"
-    let req = with_ipc_auth(http.ClientRequest.post(url).with_json<PostStreamDispatchRequest>(payload), ipc_token)
-    let resp = http.Client.execute(req)?
+    let wasm_refs = collect_step_wasm_refs(payload.inline_steps, payload.tap_steps)
+    let json_body = std.json.encode<PostStreamDispatchRequest>(payload)
+    let resp = post_json_with_wasm_retry(workerd_addr, "/dispatch/post-stream", ipc_token, json_body, wasm_refs, interceptors)?
     let elapsed_ms = weir.telemetry.ns_to_ms(std.perf.now_ns() - t0)
     m.record_ipc("post", elapsed_ms)
 

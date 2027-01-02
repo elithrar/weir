@@ -72,3 +72,22 @@ export function transformTextStream(events, transformFn, holdbackBytes = 64) {
 
   return { mutated, aborted: false, events: out };
 }
+
+/**
+ * Instantiates a pre-compiled `WebAssembly.Module` fresh for a single invocation,
+ * runs `__wasm_call_ctors()` if exported, awaits `fn(instance)`, and drops references
+ * in `finally`. Use this in hybrid JS + Wasm interceptors (`manifest.wasm`) instead of
+ * hoisting `new WebAssembly.Instance(...)` to module top-level, which would share linear
+ * memory and shadow stacks across concurrent requests on cached isolates.
+ */
+export async function withWasmInstance(wasmModule, imports, fn) {
+  let instance = new WebAssembly.Instance(wasmModule, imports || {});
+  try {
+    if (typeof instance.exports.__wasm_call_ctors === "function") {
+      instance.exports.__wasm_call_ctors();
+    }
+    return await fn(instance);
+  } finally {
+    instance = null;
+  }
+}

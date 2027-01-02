@@ -204,3 +204,15 @@ export function transformTextStream(
   transformFn: (chunk: string) => string,
   holdbackBytes?: number,
 ): PostStreamResult;
+
+/**
+ * Instantiates a pre-compiled `WebAssembly.Module` fresh for a single invocation,
+ * runs `__wasm_call_ctors()` if exported, awaits `fn(instance)`, and drops references
+ * in `finally`. Always instantiate per call in hybrid JS + Wasm hooks (`manifest.wasm`);
+ * never share a module-level `WebAssembly.Instance` across concurrent requests.
+ */
+export function withWasmInstance<T>(
+  wasmModule: WebAssembly.Module,
+  imports: WebAssembly.Imports,
+  fn: (instance: WebAssembly.Instance) => MaybePromise<T>,
+): Promise<T>;

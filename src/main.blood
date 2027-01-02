@@ -355,7 +355,13 @@ priv fn run_cli() needs { std.sys.Host, http.Client, crypto.Crypto } fails { wei
             WeirApp(app_state, app_metrics),
         } {
             http.serve_with(listen_port, opts) { _tick =>
-                weir.proxy.try_hot_reload_slot(tick_state, tick_metrics)
+                if weir.proxy.try_hot_reload_slot(tick_state, tick_metrics) {
+                    let snap = weir.proxy.acquire_snapshot(tick_state)
+                    defer weir.proxy.release_shared_state(move snap)
+                    std.sync.Shared.with<weir.proxy.GatewayState, ()>(snap) { st =>
+                        weir.workerd.sync_wasm_bundles(st.config.server.workerd_addr, st.ipc_token, st.interceptors)
+                    }
+                }
                 http.TickAction.Continue
             }?
         }

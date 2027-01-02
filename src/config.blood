@@ -189,12 +189,14 @@ pub struct Capabilities {
 pub struct ManifestLimits {
     pub max_memory_mb: u64 = 32
     pub cpu_warn_ms: u64 = 10
+    pub max_wasm_memory_pages: u64 = 256
 }
 
 @derive(std.Json, Eq, Show)
 pub struct InterceptorManifest {
     pub name: str
     pub entry: str = "index.js"
+    pub wasm: str = ""
     pub stages: Vec<str> = []
     pub capabilities: Capabilities = Capabilities {}
     pub limits: ManifestLimits = ManifestLimits {}
@@ -206,6 +208,9 @@ pub struct LoadedInterceptor {
     pub code: str
     pub code_sha256: str
     pub manifest_sha256: str
+    pub wasm_bytes: Vec<u8> = []
+    pub wasm_sha256: str = ""
+    pub wasm_module_name: str = ""
 }
 
 /// Parses `weir.jsonc` text into a `WeirConfig`.
@@ -284,8 +289,26 @@ pub fn validate(cfg: WeirConfig, manifests: Map<str, InterceptorManifest>) -> Ve
     let mk = manifests.keys_view()
     for mname in mk {
         if manifests.get_view(mname) is .Some(m) {
-            if m.entry.is_empty() || m.entry.starts_with("/") || m.entry.contains("..") || m.entry.contains("\\") {
+            if !is_safe_rel_path(m.entry) {
                 errors.push("interceptor '${mname}': manifest.entry '${m.entry}' must be a relative path inside the interceptor directory")
+            } else if !m.entry.ends_with(".js") && !m.entry.ends_with(".wasm") {
+                errors.push("interceptor '${mname}': manifest.entry '${m.entry}' must end with '.js' or '.wasm'")
+            }
+            if !m.wasm.is_empty() {
+                if !is_safe_rel_path(m.wasm) || !m.wasm.ends_with(".wasm") {
+                    errors.push("interceptor '${mname}': manifest.wasm '${m.wasm}' must be a relative '.wasm' path inside the interceptor directory")
+                }
+                if m.entry.ends_with(".wasm") {
+                    errors.push("interceptor '${mname}': manifest cannot set both entry='${m.entry}' (.wasm) and wasm='${m.wasm}'")
+                }
+                if is_reserved_worker_module(m.wasm) {
+                    errors.push("interceptor '${mname}': manifest.wasm '${m.wasm}' collides with a reserved internal module name")
+                }
+            }
+            if m.limits.max_wasm_memory_pages == 0 || m.limits.max_wasm_memory_pages > weir.wasm.HARD_MAX_WASM_PAGES {
+                errors.push("interceptor '${mname}': limits.max_wasm_memory_pages (${m.limits.max_wasm_memory_pages}) must be between 1 and ${weir.wasm.HARD_MAX_WASM_PAGES}")
+            } else if m.limits.max_memory_mb > 0 && m.limits.max_wasm_memory_pages > m.limits.max_memory_mb * 16 {
+                errors.push("interceptor '${mname}': limits.max_wasm_memory_pages (${m.limits.max_wasm_memory_pages}) exceeds limits.max_memory_mb (${m.limits.max_memory_mb} MiB)")
             }
             if m.capabilities.http.enabled && m.capabilities.http.allowed_hosts.len() == 0 {
                 errors.push("interceptor '${mname}': capabilities.http.enabled=true requires non-empty allowed_hosts")
@@ -493,8 +516,52 @@ priv fn validate_steps(
 /// Computes SHA-256 hex digest of a string.
 pub fn sha256_hex(s: str) -> str {
     let bytes = std.bytes.of_str(s)
-    let digest: [u8; 32] = std.crypto.sha256(bytes.view_of())
+    sha256_bytes_hex(bytes.view_of())
+}
+
+/// Computes lowercase 64-hex SHA-256 digest of a raw byte slice.
+pub fn sha256_bytes_hex(bytes: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(bytes)
     std.enc.hex_str(digest)
+}
+
+priv fn is_safe_rel_path(p: str) -> bool {
+    !p.is_empty()
+        && !p.starts_with("/")
+        && !p.contains("..")
+        && !p.contains("\\")
+        && !has_control_or_space(p)
+}
+
+priv fn is_reserved_worker_module(name: str) -> bool {
+    name == "__lockdown.js" || name == "__bootstrap.js" || name == "interceptor.js"
+}
+
+/// Verifies a relative file path inside `sub` exists, is a regular non-symlink file, and
+/// resolves strictly beneath `resolved_sub`.
+priv fn resolve_contained_file(
+    sub: str,
+    resolved_sub: str,
+    rel_path: str,
+    interceptor_name: str,
+    field_label: str,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError, ConfigError } {
+    if !is_safe_rel_path(rel_path) {
+        fail ConfigError { message: "interceptor '${interceptor_name}': invalid ${field_label} '${rel_path}'" }
+    }
+    let full_path = std.path.join(sub, rel_path)
+    if !std.sys.Fs.exists(full_path)? {
+        fail ConfigError { message: "interceptor '${interceptor_name}': missing ${field_label} file '${full_path}'" }
+    }
+    let st = std.sys.Fs.lstat(full_path)?
+    if st.kind is .Symlink || !(st.kind is .File) {
+        fail ConfigError { message: "interceptor '${interceptor_name}': ${field_label} file '${rel_path}' must be a regular file (symlinks forbidden)" }
+    }
+    let resolved = std.sys.Fs.resolve(full_path)?
+    if !resolved.starts_with("${resolved_sub}/") {
+        fail ConfigError { message: "interceptor '${interceptor_name}': ${field_label} path escapes interceptor directory" }
+    }
+    resolved
 }
 
 /// Computes a combined fingerprint across all `file:*` secret paths referenced by `cfg`
@@ -529,8 +596,9 @@ pub fn secrets_fingerprint(cfg: WeirConfig) -> str needs { std.sys.Fs } {
     sha256_hex(buf)
 }
 
-/// Loads all interceptors from `dir` (each subdirectory `<name>/manifest.jsonc` + entry JS),
-/// enforcing `manifest.name == dir_name`, no duplicate names, and symlink containment.
+/// Loads all interceptors from `dir` (each subdirectory `<name>/manifest.jsonc` + `.js`/`.wasm`),
+/// enforcing `manifest.name == dir_name`, no duplicate names, symlink containment, and
+/// load-time Wasm binary & Memory-section validation.
 pub fn load_interceptors_dir(dir: str) -> Map<str, LoadedInterceptor> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, ConfigError } {
     let out: Map<str, LoadedInterceptor> = Map.new()
     if !std.sys.Fs.exists(dir)? {
@@ -561,31 +629,72 @@ pub fn load_interceptors_dir(dir: str) -> Map<str, LoadedInterceptor> needs { st
                 if out.contains(manifest.name) {
                     fail ConfigError { message: "duplicate interceptor name '${manifest.name}'" }
                 }
-                if manifest.entry.is_empty() || manifest.entry.starts_with("/") || manifest.entry.contains("..") || manifest.entry.contains("\\") {
-                    fail ConfigError { message: "interceptor '${manifest.name}': invalid manifest.entry '${manifest.entry}'" }
+                if !manifest.entry.ends_with(".js") && !manifest.entry.ends_with(".wasm") {
+                    fail ConfigError { message: "interceptor '${manifest.name}': manifest.entry '${manifest.entry}' must end with '.js' or '.wasm'" }
                 }
-                let entry_path = std.path.join(sub, manifest.entry)
-                if !std.sys.Fs.exists(entry_path)? {
-                    fail ConfigError { message: "interceptor '${manifest.name}': missing entry file '${entry_path}'" }
+                if !manifest.wasm.is_empty() {
+                    if manifest.entry.ends_with(".wasm") {
+                        fail ConfigError { message: "interceptor '${manifest.name}': manifest cannot set both entry='${manifest.entry}' (.wasm) and wasm='${manifest.wasm}'" }
+                    }
+                    if !manifest.wasm.ends_with(".wasm") || is_reserved_worker_module(manifest.wasm) {
+                        fail ConfigError { message: "interceptor '${manifest.name}': invalid manifest.wasm '${manifest.wasm}'" }
+                    }
                 }
-                let e_st = std.sys.Fs.lstat(entry_path)?
-                if e_st.kind is .Symlink || !(e_st.kind is .File) {
-                    fail ConfigError { message: "interceptor '${manifest.name}': entry file '${manifest.entry}' must be a regular file (symlinks forbidden)" }
+                let max_pages = manifest.limits.max_wasm_memory_pages
+                if max_pages == 0 || max_pages > weir.wasm.HARD_MAX_WASM_PAGES {
+                    fail ConfigError { message: "interceptor '${manifest.name}': limits.max_wasm_memory_pages (${max_pages}) must be between 1 and ${weir.wasm.HARD_MAX_WASM_PAGES}" }
                 }
+                let uses_wasm = manifest.entry.ends_with(".wasm") || !manifest.wasm.is_empty()
+                if uses_wasm && manifest.limits.max_memory_mb > 0 && max_pages > manifest.limits.max_memory_mb * 16 {
+                    fail ConfigError { message: "interceptor '${manifest.name}': limits.max_wasm_memory_pages (${max_pages} pages) exceeds limits.max_memory_mb (${manifest.limits.max_memory_mb} MiB)" }
+                }
+
                 let resolved_sub = std.sys.Fs.resolve(sub)?
-                let resolved_entry = std.sys.Fs.resolve(entry_path)?
-                if !resolved_entry.starts_with("${resolved_sub}/") {
-                    fail ConfigError { message: "interceptor '${manifest.name}': entry path escapes interceptor directory" }
+                let resolved_entry = resolve_contained_file(sub, resolved_sub, manifest.entry, manifest.name, "manifest.entry")?
+
+                if manifest.entry.ends_with(".wasm") {
+                    // Pure Wasm mode: Weir auto-generates the JSPI wrapper inside the Dynamic Worker.
+                    let raw_wasm = std.sys.Fs.read(resolved_entry)?
+                    let summary = weir.wasm.validate_wasm_binary(raw_wasm.view_of(), max_pages)?
+                    weir.wasm.validate_pure_wasm_exports(summary, manifest.stages, manifest.name)?
+                    let w_sha = sha256_bytes_hex(raw_wasm.view_of())
+                    let loaded = LoadedInterceptor {
+                        name: manifest.name.clone(),
+                        manifest: move manifest,
+                        code: "",
+                        code_sha256: "",
+                        manifest_sha256: sha256_hex(m_text),
+                        wasm_bytes: move raw_wasm,
+                        wasm_sha256: move w_sha,
+                        wasm_module_name: "hook.wasm",
+                    }
+                    out.insert(loaded.name.clone(), move loaded)
+                } else {
+                    // JS/TS mode (optionally paired with a sibling `.wasm` module in hybrid mode).
+                    let code = std.sys.Fs.read_text(resolved_entry)?
+                    let wasm_bytes: Vec<u8> = []
+                    let wasm_sha: str = ""
+                    let wasm_mod_name: str = ""
+                    if !manifest.wasm.is_empty() {
+                        let resolved_wasm = resolve_contained_file(sub, resolved_sub, manifest.wasm, manifest.name, "manifest.wasm")?
+                        let raw_wasm = std.sys.Fs.read(resolved_wasm)?
+                        let _summary = weir.wasm.validate_wasm_binary(raw_wasm.view_of(), max_pages)?
+                        wasm_sha = sha256_bytes_hex(raw_wasm.view_of())
+                        wasm_mod_name = manifest.wasm.clone()
+                        wasm_bytes = move raw_wasm
+                    }
+                    let loaded = LoadedInterceptor {
+                        name: manifest.name.clone(),
+                        manifest: move manifest,
+                        code_sha256: sha256_hex(code),
+                        manifest_sha256: sha256_hex(m_text),
+                        code: move code,
+                        wasm_bytes: move wasm_bytes,
+                        wasm_sha256: move wasm_sha,
+                        wasm_module_name: move wasm_mod_name,
+                    }
+                    out.insert(loaded.name.clone(), move loaded)
                 }
-                let code = std.sys.Fs.read_text(resolved_entry)?
-                let loaded = LoadedInterceptor {
-                    name: manifest.name.clone(),
-                    manifest: move manifest,
-                    code_sha256: sha256_hex(code),
-                    manifest_sha256: sha256_hex(m_text),
-                    code: move code,
-                }
-                out.insert(loaded.name.clone(), move loaded)
             }
         }
     }
