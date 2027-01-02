@@ -17,8 +17,17 @@ strong, b {
   font-weight: 700;
 }
 
+html {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: clip;
+}
+
 body {
   margin: 0;
+  width: 100%;
+  max-width: 100%;
+  overflow-x: clip;
   background: var(--osc-shell);
   color: var(--osc-ink);
   font-family: var(--osc-mono);
@@ -44,6 +53,8 @@ summary:focus-visible {
 
 /* Top instrument nav with centered Weir wordmark */
 .osc-topbar {
+  width: 100%;
+  max-width: 100%;
   background: var(--osc-panel);
   border-bottom: 1px solid var(--osc-edge);
   box-shadow: var(--osc-bevel);
@@ -53,7 +64,9 @@ summary:focus-visible {
 }
 
 .osc-topbar-inner {
+  width: 100%;
   max-width: 960px;
+  min-width: 0;
   margin: 0 auto;
   padding: 0.45rem 1rem;
   display: grid;
@@ -66,6 +79,7 @@ summary:focus-visible {
   display: flex;
   align-items: center;
   gap: 0.75rem;
+  min-width: 0;
   font-size: var(--osc-small);
   text-transform: uppercase;
   letter-spacing: 0.05em;
@@ -90,6 +104,7 @@ summary:focus-visible {
   box-shadow: var(--osc-bevel);
   padding: 0.22rem 0.65rem;
   text-decoration: none;
+  flex-shrink: 0;
 }
 
 .osc-logo-img {
@@ -103,6 +118,7 @@ summary:focus-visible {
   align-items: center;
   justify-content: flex-end;
   gap: 0.45rem;
+  min-width: 0;
 }
 
 .osc-key {
@@ -147,14 +163,18 @@ summary:focus-visible {
 
 /* Single-page instrument container */
 .osc-page {
-  max-width: 960px;
+  max-width: min(960px, 100%);
   width: 100%;
+  min-width: 0;
   margin: 0 auto;
   padding: 1.15rem 1rem 2rem 1rem;
   flex: 1;
 }
 
 .osc-sheet {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   background: var(--osc-paper);
   border: 1px solid var(--osc-edge);
   box-shadow: var(--osc-bevel);
@@ -164,6 +184,7 @@ summary:focus-visible {
 .osc-hero {
   display: flex;
   flex-direction: column;
+  min-width: 0;
   gap: 0.5rem;
   padding-bottom: 1.1rem;
   border-bottom: 1px solid var(--osc-rule);
@@ -394,6 +415,16 @@ details.osc-disclosure[open] .osc-chevron {
   border-top: 1px solid var(--osc-rule);
   background: var(--osc-shade);
   padding: 0.85rem 1rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.osc-code-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .osc-disclosure-note {
@@ -403,12 +434,38 @@ details.osc-disclosure[open] .osc-chevron {
 }
 
 /* Code blocks */
+.osc-section,
+details.osc-disclosure,
+.osc-tabs-wrap,
+.osc-tabpanel,
+.osc-flow-panel,
+.osc-code,
+.osc-code-body {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.osc-code {
+  width: 100%;
+}
+
+.osc-code-body {
+  width: 100%;
+  -webkit-overflow-scrolling: touch;
+}
+
+.osc-code-body diffs-container {
+  max-inline-size: 100%;
+  min-inline-size: 0;
+}
+
 pre {
   background: var(--osc-shade);
   border: 1px solid var(--osc-edge);
   box-shadow: var(--osc-well);
   padding: 0.8rem 0.95rem;
   overflow-x: auto;
+  max-width: 100%;
   font-size: var(--osc-label);
   line-height: 1.5;
   margin: 0;
@@ -427,6 +484,7 @@ code {
   background: var(--osc-shade);
   border: 1px solid var(--osc-rule);
   padding: 0.05rem 0.28rem;
+  overflow-wrap: anywhere;
 }
 
 /* Oscilloscope Tabs (aligned with oscilloscope/theme/navigation.css) */
@@ -512,9 +570,18 @@ code {
   color: var(--text-color-kumo-info);
 }
 
+.osc-badge--wasm {
+  background: var(--osc-tint);
+  color: var(--osc-link);
+}
+
 /* Compact oscilloscope data tables */
 .osc-table-wrap {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
   margin: 0.75rem 0 1rem 0;
 }
 
@@ -855,7 +922,8 @@ details.osc-disclosure {
 
 @media (max-width: 720px) {
   .osc-topbar-inner {
-    grid-template-columns: auto 1fr;
+    grid-template-columns: auto minmax(0, 1fr);
+    padding: 0.45rem 0.75rem;
   }
   .osc-top-links {
     display: none;
@@ -863,8 +931,17 @@ details.osc-disclosure {
   .osc-logo-link {
     justify-self: start;
   }
+  .osc-page {
+    padding: 0.85rem 0.65rem 1.75rem 0.65rem;
+  }
   .osc-sheet {
-    padding: 1rem;
+    padding: 1rem 0.9rem;
+  }
+  .osc-disclosure-body {
+    padding: 0.65rem;
+  }
+  .osc-tabpanel {
+    padding: 0.7rem;
   }
   .osc-summary-meta {
     padding-left: calc(1ch + 0.5rem);

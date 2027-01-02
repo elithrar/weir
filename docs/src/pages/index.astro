@@ -230,6 +230,43 @@ export default {
   },
 };`;
 
+const wasmBloodExample = `// interceptors/policy-guard/src/lib.blood
+namespace policy_guard
+
+@export("weir_pre")
+pub fn on_pre() -> i32 needs { weir_sdk.WeirHost } {
+    weir_sdk.run_pre { req, ctx =>
+        let actor = ctx.crypto.tokenize("audit-hmac-v1", ctx.principal.key_fingerprint) ?? "anon"
+        let resp = ctx.http.post("https://policy.internal/v1/check", "{\\"actor\\":\\"\${actor}\\",\\"model\\":\\"\${req.model}\\"}")
+        ctx.telemetry.log("info", "policy check", [("actor", actor), ("status", "\${resp.status}")])
+        if resp.status == 403 {
+            ctx.reject(403, "policy_denied", "Blocked by policy service")
+        } else {
+            ctx.pass()
+        }
+    }
+}`;
+
+const wasmManifestExample = `// interceptors/policy-guard/manifest.jsonc (no index.js needed)
+{
+  "name": "policy-guard",
+  "entry": "hook.wasm",
+  "stages": ["pre"],
+  "capabilities": {
+    "telemetry": { "logs": true, "otel": true },
+    "mutate": true,
+    "http": {
+      "enabled": true,
+      "allow_inline": true,
+      "allowed_methods": ["POST"],
+      "allowed_hosts": ["policy.internal"],
+      "max_requests": 1,
+      "credentials": { "policy.internal": "secret:policy_token" }
+    },
+    "crypto": { "enabled": true, "keys": ["audit-hmac-v1"] }
+  }
+}`;
+
 const codexSnippet = `# Run Weir locally (pass-through keeps your existing OpenAI credentials)
 weir serve --config examples/02-inline-pii-redaction/weir.jsonc
 
@@ -661,6 +698,36 @@ cd docs && npm ci && npm run build`;
       </summary>
       <div class="osc-disclosure-body">
         <CodeBlock name="audit-token-exchange.ts" lang="ts" code={authTsExample} />
+      </div>
+    </details>
+
+    <h3 id="wasm-interceptors">Wasm interceptors</h3>
+    <p>
+      Compile hooks to WebAssembly (Blood, Rust, Zig, or C) and point <code>manifest.jsonc</code>
+      straight at the <code>.wasm</code> file. Weir instantiates a fresh module per call inside
+      workerd with JSPI, so host crypto, scoped HTTP, and telemetry work with zero JS glue:
+    </p>
+
+    <details class="osc-disclosure" id="example-wasm-policy-guard">
+      <summary>
+        <span class="osc-summary-left">
+          <span class="osc-chevron" aria-hidden="true">▸</span>
+          <span class="osc-summary-text"><strong>policy-guard</strong> — Blood → Wasm (<code>entry: "hook.wasm"</code>)</span>
+        </span>
+        <span class="osc-summary-meta">
+          <span class="osc-badge osc-badge--wasm">WASM</span>
+          <span class="osc-badge">ZERO JS</span>
+        </span>
+      </summary>
+      <div class="osc-disclosure-body">
+        <p class="osc-disclosure-note">
+          Build with <code>blood build policy_guard --target wasm32-unknown-unknown --emit cdylib --wasm-stack-size 131072 -o hook.wasm</code>
+          (using <a href="https://github.com/elithrar/weir/tree/main/sdk/blood" rel="noreferrer"><code>sdk/blood</code></a>).
+        </p>
+        <div class="osc-code-stack">
+          <CodeBlock name="lib.blood" lang="rust" code={wasmBloodExample} />
+          <CodeBlock name="manifest.jsonc" lang="jsonc" code={wasmManifestExample} />
+        </div>
       </div>
     </details>
   </section>
