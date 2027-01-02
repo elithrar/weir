@@ -329,13 +329,12 @@ amp config model-providers add-router custom-url --workspace \\
     <p class="osc-kicker">a self-hosted LLM gateway with dynamic code execution</p>
     <h1>Weir?</h1>
     <p class="osc-lead">
-      Weir is a self-hosted LLM gateway that runs hot-reloadable JS/TS interceptors in isolated
-      workerd sandboxes.
+      Weir is a self-hosted LLM gateway with hot-reloadable JS/TS interceptors to redact PII,
+      enforce policy, or tap streams for evals and logs.
     </p>
     <p class="osc-lead">
-      Point Codex, Claude Code, OpenCode, or Pi straight at it with your existing credentials and
-      streaming APIs intact. No rigid built-in plugin ceiling, and no untrusted code inside the
-      proxy itself.
+      Each hook runs in an isolated workerd sandbox, so you can point Codex, Claude Code, OpenCode,
+      or Pi straight at it with your existing credentials and streaming APIs intact.
     </p>
   </header>
 
