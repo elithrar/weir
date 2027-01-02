@@ -62,6 +62,20 @@ const ogImage = "https://weir.questionable.services/og.png";
           <img src="/weir-logo.svg" alt="weir" class="osc-logo-img" width="56" height="28" />
         </a>
         <div class="osc-top-controls">
+          <button
+            type="button"
+            class="osc-key osc-icon-key"
+            id="osc-search-open"
+            aria-label="Search headings and subheadings"
+            aria-haspopup="dialog"
+            aria-keyshortcuts="Meta+K Control+K /"
+            title="Search (⌘K)"
+          >
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="square" aria-hidden="true">
+              <circle cx="7" cy="7" r="4.5" />
+              <line x1="10.4" y1="10.4" x2="14" y2="14" />
+            </svg>
+          </button>
           <a
             class="osc-key osc-icon-key"
             href="https://github.com/elithrar/weir"
@@ -94,6 +108,45 @@ const ogImage = "https://weir.questionable.services/og.png";
     <footer class="osc-footer">
       <a href="https://github.com/elithrar/weir" rel="noreferrer">find the code on GitHub</a>
     </footer>
+
+    <dialog id="osc-palette-dialog" class="osc-dialog osc-palette-dialog" aria-labelledby="osc-palette-title">
+      <h2 id="osc-palette-title" class="osc-sr-only">Search headings and subheadings</h2>
+      <div class="osc-palette-bar">
+        <svg class="osc-palette-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="square" aria-hidden="true">
+          <circle cx="7" cy="7" r="4.5" />
+          <line x1="10.4" y1="10.4" x2="14" y2="14" />
+        </svg>
+        <input
+          id="osc-palette-input"
+          class="osc-palette-input"
+          type="text"
+          role="combobox"
+          aria-label="Search headings and subheadings"
+          aria-autocomplete="list"
+          aria-expanded="true"
+          aria-controls="osc-palette-list"
+          placeholder="Search headings, examples, and clients..."
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <button
+          type="button"
+          class="osc-key osc-icon-key osc-palette-close"
+          id="osc-palette-close"
+          aria-label="Close search"
+        >×</button>
+      </div>
+      <div id="osc-palette-list" class="osc-palette-list" role="listbox" aria-label="Headings and subheadings"></div>
+      <p id="osc-palette-empty" class="osc-palette-empty" hidden>No matching headings or subheadings.</p>
+      <div class="osc-palette-footer">
+        <span class="osc-palette-hints" aria-hidden="true">
+          <span><kbd>↑↓</kbd> move</span>
+          <span><kbd>↵</kbd> jump</span>
+          <span><kbd>esc</kbd> close</span>
+        </span>
+        <span id="osc-palette-count" class="osc-palette-count" aria-live="polite"></span>
+      </div>
+    </dialog>
 
     <dialog id="osc-about-dialog" class="osc-dialog osc-about-dialog" aria-labelledby="osc-about-title">
       <div class="osc-dialog-header">
@@ -165,6 +218,410 @@ const ogImage = "https://weir.questionable.services/og.png";
             });
           });
         });
+
+        // Command palette across page headings, subheadings, examples, and client tabs
+        const paletteDialog = document.getElementById("osc-palette-dialog");
+        const paletteOpen = document.getElementById("osc-search-open");
+        const paletteClose = document.getElementById("osc-palette-close");
+        const paletteInput = document.getElementById("osc-palette-input");
+        const paletteList = document.getElementById("osc-palette-list");
+        const paletteEmpty = document.getElementById("osc-palette-empty");
+        const paletteCount = document.getElementById("osc-palette-count");
+
+        if (paletteDialog && paletteInput && paletteList) {
+          const normalize = (s) => (s || "").replace(/\s+/g, " ").trim();
+          const shortSectionTitle = (el) => {
+            const sec = el.closest("section");
+            const h2 = sec?.querySelector("h2");
+            return h2 ? normalize(h2.textContent) : "";
+          };
+
+          const collectEntries = () => {
+            const main = document.querySelector("main.osc-sheet");
+            if (!main) return [];
+            const items = [];
+
+            // 1. Headings & subheadings (h2, h3, h4)
+            main.querySelectorAll("h2, h3, h4").forEach((heading) => {
+              const title = normalize(heading.textContent);
+              if (!title) return;
+              const isSection = heading.tagName === "H2";
+              const sec = heading.closest("section");
+              const target = isSection && sec ? sec : heading;
+              const id = target.id || heading.id || "";
+              const parentLabel = isSection ? "" : shortSectionTitle(heading);
+              const keywordTerms = [];
+              if (isSection && sec) {
+                sec.querySelectorAll("ul.osc-list li > strong").forEach((b) => {
+                  const t = normalize(b.textContent);
+                  if (t) keywordTerms.push(t);
+                });
+                sec.querySelectorAll("table.isolate tbody tr").forEach((row) => {
+                  const cell = row.querySelector("th, td");
+                  const t = normalize(cell?.textContent);
+                  if (t) keywordTerms.push(t);
+                });
+              }
+              items.push({
+                group: "Sections",
+                kind: isSection ? "section" : "subheading",
+                title,
+                subtitle: "",
+                meta: parentLabel || "Section",
+                keywords: keywordTerms,
+                id,
+                element: target,
+                focusTarget: heading,
+              });
+            });
+
+            // 2. Expandable examples (<details class="osc-disclosure">)
+            main.querySelectorAll("details.osc-disclosure").forEach((details) => {
+              const summaryText = normalize(details.querySelector(".osc-summary-text")?.textContent);
+              if (!summaryText) return;
+              const sepIdx = summaryText.indexOf(" — ");
+              const title = sepIdx >= 0 ? summaryText.slice(0, sepIdx) : summaryText;
+              const subtitle = sepIdx >= 0 ? summaryText.slice(sepIdx + 3) : "";
+              const badges = Array.from(details.querySelectorAll(".osc-summary-meta .osc-badge"))
+                .map((b) => normalize(b.textContent))
+                .filter(Boolean);
+              items.push({
+                group: "Examples",
+                kind: "disclosure",
+                title,
+                subtitle,
+                meta: shortSectionTitle(details).replace(/^\d+\.\s*/, "").replace(/\s*\([^)]*\)\s*$/, "") || "Example",
+                keywords: badges,
+                id: details.id || "",
+                element: details,
+                focusTarget: details.querySelector("summary") || details,
+              });
+            });
+
+            // 3. Client configuration tabs
+            main.querySelectorAll('[data-osc-tabs] [role="tab"]').forEach((tab) => {
+              const title = normalize(tab.textContent);
+              if (!title) return;
+              const panelId = tab.getAttribute("aria-controls");
+              const panel = panelId ? document.getElementById(panelId) : null;
+              const codeName = normalize(panel?.querySelector("[data-code-header]")?.textContent);
+              items.push({
+                group: "Clients",
+                kind: "tab",
+                title,
+                subtitle: "Client configuration",
+                meta: "Clients",
+                keywords: codeName ? [codeName, "client", "cli", "pass-through"] : ["client", "cli"],
+                id: tab.id || "",
+                element: tab,
+                focusTarget: tab,
+              });
+            });
+
+            return items;
+          };
+
+          const allEntries = collectEntries();
+          let filtered = allEntries.slice();
+          let activeIndex = 0;
+          let returnFocusEl = null;
+          let navigated = false;
+          let flashTimer = null;
+
+          const scoreEntry = (entry, tokens) => {
+            if (tokens.length === 0) return { score: 1, matchedKeyword: "" };
+            const titleL = entry.title.toLowerCase();
+            const subL = entry.subtitle.toLowerCase();
+            const metaL = entry.meta.toLowerCase();
+            const kwL = entry.keywords.map((k) => k.toLowerCase());
+            let score = 0;
+            let matchedKeyword = "";
+            for (const tok of tokens) {
+              const inTitle = titleL.indexOf(tok);
+              const inSub = subL.indexOf(tok);
+              const inMeta = metaL.indexOf(tok);
+              const kwIdx = kwL.findIndex((k) => k.includes(tok));
+              if (inTitle === -1 && inSub === -1 && inMeta === -1 && kwIdx === -1) return null;
+              if (inTitle === 0) score += 120;
+              else if (inTitle > 0) score += 80;
+              else if (inSub >= 0) score += 45;
+              else if (inMeta >= 0) score += 25;
+              else if (kwIdx >= 0) {
+                score += 18;
+                if (!matchedKeyword) matchedKeyword = entry.keywords[kwIdx];
+              }
+            }
+            if (entry.kind === "section") score += 6;
+            else if (entry.kind === "subheading") score += 4;
+            return { score, matchedKeyword };
+          };
+
+          const appendHighlighted = (parent, text, tokens) => {
+            if (!text || tokens.length === 0) {
+              parent.appendChild(document.createTextNode(text));
+              return;
+            }
+            const lower = text.toLowerCase();
+            const ranges = [];
+            for (const tok of tokens) {
+              let start = 0;
+              while (tok.length > 0) {
+                const idx = lower.indexOf(tok, start);
+                if (idx === -1) break;
+                ranges.push([idx, idx + tok.length]);
+                start = idx + tok.length;
+              }
+            }
+            if (ranges.length === 0) {
+              parent.appendChild(document.createTextNode(text));
+              return;
+            }
+            ranges.sort((a, b) => a[0] - b[0]);
+            const merged = [];
+            for (const r of ranges) {
+              const prev = merged[merged.length - 1];
+              if (prev && r[0] <= prev[1]) prev[1] = Math.max(prev[1], r[1]);
+              else merged.push([r[0], r[1]]);
+            }
+            let cursor = 0;
+            for (const [s, e] of merged) {
+              if (s > cursor) parent.appendChild(document.createTextNode(text.slice(cursor, s)));
+              const mark = document.createElement("mark");
+              mark.textContent = text.slice(s, e);
+              parent.appendChild(mark);
+              cursor = e;
+            }
+            if (cursor < text.length) parent.appendChild(document.createTextNode(text.slice(cursor)));
+          };
+
+          const updateActiveOption = (scrollIntoView = true) => {
+            const options = paletteList.querySelectorAll('[role="option"]');
+            options.forEach((opt, i) => {
+              const isSelected = i === activeIndex;
+              opt.setAttribute("aria-selected", isSelected ? "true" : "false");
+              if (isSelected) {
+                paletteInput.setAttribute("aria-activedescendant", opt.id);
+                if (scrollIntoView) opt.scrollIntoView({ block: "nearest" });
+              }
+            });
+            if (options.length === 0) {
+              paletteInput.removeAttribute("aria-activedescendant");
+            }
+          };
+
+          const jumpToEntry = (entry) => {
+            navigated = true;
+            paletteDialog.close();
+            if (entry.kind === "disclosure" && entry.element instanceof HTMLDetailsElement) {
+              entry.element.open = true;
+            } else if (entry.kind === "tab") {
+              entry.element.click();
+            }
+            const scrollTarget = entry.kind === "tab"
+              ? entry.element.closest("section") || entry.element
+              : entry.element;
+            const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+            scrollTarget.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block: "start" });
+            if (entry.id) {
+              history.replaceState(null, "", "#" + entry.id);
+            }
+            const focusEl = entry.focusTarget || scrollTarget;
+            if (!focusEl.hasAttribute("tabindex") && !focusEl.matches("a, button, summary, input")) {
+              focusEl.setAttribute("tabindex", "-1");
+            }
+            focusEl.focus({ preventScroll: true });
+            const flashTarget = entry.kind === "disclosure"
+              ? entry.element.querySelector("summary") || entry.element
+              : entry.kind === "tab"
+                ? entry.element
+                : entry.focusTarget || entry.element;
+            document.querySelectorAll(".osc-jump-flash").forEach((el) => el.classList.remove("osc-jump-flash"));
+            flashTarget.classList.add("osc-jump-flash");
+            clearTimeout(flashTimer);
+            flashTimer = setTimeout(() => flashTarget.classList.remove("osc-jump-flash"), 1600);
+          };
+
+          const render = () => {
+            const query = paletteInput.value;
+            const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+            const scored = [];
+            for (const entry of allEntries) {
+              const res = scoreEntry(entry, tokens);
+              if (res) scored.push({ entry, ...res });
+            }
+            if (tokens.length > 0) {
+              scored.sort((a, b) => b.score - a.score);
+            }
+            filtered = [];
+            activeIndex = 0;
+            paletteList.textContent = "";
+
+            if (scored.length === 0) {
+              paletteList.hidden = true;
+              paletteEmpty.hidden = false;
+              paletteInput.setAttribute("aria-expanded", "false");
+              paletteInput.removeAttribute("aria-activedescendant");
+              if (paletteCount) paletteCount.textContent = "0 matches";
+              return;
+            }
+
+            paletteList.hidden = false;
+            paletteEmpty.hidden = true;
+            paletteInput.setAttribute("aria-expanded", "true");
+            if (paletteCount) {
+              paletteCount.textContent = tokens.length > 0
+                ? `${scored.length} ${scored.length === 1 ? "match" : "matches"}`
+                : `${scored.length} items`;
+            }
+
+            // Preserve natural groups when browsing; order groups by highest-ranked hit when filtering
+            const groupOrder = tokens.length > 0
+              ? Array.from(new Set(scored.map((s) => s.entry.group)))
+              : ["Sections", "Examples", "Clients"];
+
+            let flatIdx = 0;
+            groupOrder.forEach((groupName, gIdx) => {
+              const groupItems = scored.filter((s) => s.entry.group === groupName);
+              if (groupItems.length === 0) return;
+
+              const groupEl = document.createElement("div");
+              groupEl.className = "osc-palette-group";
+              groupEl.setAttribute("role", "group");
+              const labelId = `osc-palette-grp-${gIdx}`;
+              groupEl.setAttribute("aria-labelledby", labelId);
+
+              const labelEl = document.createElement("div");
+              labelEl.id = labelId;
+              labelEl.className = "osc-palette-group-label";
+              labelEl.setAttribute("role", "presentation");
+              labelEl.textContent = groupName;
+              groupEl.appendChild(labelEl);
+
+              groupItems.forEach(({ entry, matchedKeyword }) => {
+                const idx = flatIdx++;
+                filtered.push(entry);
+                const opt = document.createElement("div");
+                opt.id = `osc-palette-opt-${idx}`;
+                opt.className = "osc-palette-item" + (entry.kind === "subheading" ? " osc-palette-item--sub" : "");
+                opt.setAttribute("role", "option");
+                opt.setAttribute("aria-selected", idx === 0 ? "true" : "false");
+
+                const mainCol = document.createElement("span");
+                mainCol.className = "osc-palette-item-main";
+
+                const titleEl = document.createElement("span");
+                titleEl.className = "osc-palette-item-title";
+                if (entry.kind === "subheading") {
+                  const prefix = document.createElement("span");
+                  prefix.className = "osc-palette-sub-glyph";
+                  prefix.setAttribute("aria-hidden", "true");
+                  prefix.textContent = "↳ ";
+                  titleEl.appendChild(prefix);
+                }
+                appendHighlighted(titleEl, entry.title, tokens);
+                mainCol.appendChild(titleEl);
+
+                const subText = entry.subtitle || (matchedKeyword ? `includes: ${matchedKeyword}` : "");
+                if (subText) {
+                  const subEl = document.createElement("span");
+                  subEl.className = "osc-palette-item-sub";
+                  appendHighlighted(subEl, subText, tokens);
+                  mainCol.appendChild(subEl);
+                }
+
+                const metaEl = document.createElement("span");
+                metaEl.className = "osc-palette-item-meta";
+                metaEl.textContent = entry.meta;
+
+                opt.appendChild(mainCol);
+                opt.appendChild(metaEl);
+
+                opt.addEventListener("pointermove", () => {
+                  if (activeIndex !== idx) {
+                    activeIndex = idx;
+                    updateActiveOption(false);
+                  }
+                });
+                opt.addEventListener("click", () => jumpToEntry(entry));
+                groupEl.appendChild(opt);
+              });
+
+              paletteList.appendChild(groupEl);
+            });
+
+            updateActiveOption(false);
+          };
+
+          const openPalette = (triggerEl) => {
+            if (aboutDialog?.open) aboutDialog.close();
+            if (paletteDialog.open) {
+              paletteInput.focus();
+              paletteInput.select();
+              return;
+            }
+            returnFocusEl = triggerEl || document.activeElement;
+            navigated = false;
+            paletteInput.value = "";
+            render();
+            if (typeof paletteDialog.showModal === "function") {
+              paletteDialog.showModal();
+              paletteInput.focus();
+            }
+          };
+
+          paletteOpen?.addEventListener("click", () => openPalette(paletteOpen));
+          paletteClose?.addEventListener("click", () => paletteDialog.close());
+          paletteDialog.addEventListener("click", (e) => {
+            if (e.target === paletteDialog) paletteDialog.close();
+          });
+          paletteDialog.addEventListener("close", () => {
+            if (!navigated && returnFocusEl && typeof returnFocusEl.focus === "function") {
+              returnFocusEl.focus();
+            }
+          });
+          paletteInput.addEventListener("input", render);
+          paletteInput.addEventListener("keydown", (e) => {
+            if (e.key === "ArrowDown" || (e.ctrlKey && e.key.toLowerCase() === "n")) {
+              if (filtered.length === 0) return;
+              e.preventDefault();
+              activeIndex = (activeIndex + 1) % filtered.length;
+              updateActiveOption(true);
+            } else if (e.key === "ArrowUp" || (e.ctrlKey && e.key.toLowerCase() === "p")) {
+              if (filtered.length === 0) return;
+              e.preventDefault();
+              activeIndex = (activeIndex - 1 + filtered.length) % filtered.length;
+              updateActiveOption(true);
+            } else if (e.key === "Enter") {
+              if (filtered[activeIndex]) {
+                e.preventDefault();
+                jumpToEntry(filtered[activeIndex]);
+              }
+            }
+          });
+
+          document.addEventListener("keydown", (e) => {
+            if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "k") {
+              e.preventDefault();
+              if (paletteDialog.open) paletteDialog.close();
+              else openPalette(document.activeElement);
+            } else if (
+              e.key === "/" &&
+              !e.metaKey &&
+              !e.ctrlKey &&
+              !e.altKey &&
+              !paletteDialog.open &&
+              !aboutDialog?.open
+            ) {
+              const target = e.target;
+              const inField = target instanceof HTMLElement &&
+                (target.matches("input, textarea, select") || target.isContentEditable);
+              if (!inField) {
+                e.preventDefault();
+                openPalette(document.activeElement);
+              }
+            }
+          });
+        }
       })();
     </script>
   </body>
