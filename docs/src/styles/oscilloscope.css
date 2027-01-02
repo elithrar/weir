@@ -6,11 +6,22 @@
 @import "../../vendor/oscilloscope/theme/controls.css";
 @import "../../vendor/oscilloscope/theme/navigation.css";
 @import "../../vendor/oscilloscope/theme/data.css";
+@import "../../vendor/oscilloscope/theme/dialog.css";
 @import "../../vendor/oscilloscope/theme/accessibility.css";
+
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="oscilloscope"] {
+    color-scheme: dark;
+  }
+}
 
 *, *::before, *::after {
   box-sizing: border-box;
   border-radius: 0;
+}
+
+strong, b {
+  font-weight: 700;
 }
 
 body {
@@ -115,6 +126,22 @@ summary:focus-visible {
   text-decoration: none;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+}
+
+.osc-icon-key {
+  width: 2rem;
+  height: 2rem;
+  padding: 0;
+  font-size: 0.9rem;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.osc-icon-key svg {
+  width: 16px;
+  height: 16px;
+  display: block;
 }
 
 .osc-key:hover {
@@ -168,6 +195,10 @@ summary:focus-visible {
   color: var(--osc-ink);
   margin: 0;
   max-width: 72ch;
+}
+
+.osc-lead + .osc-lead {
+  margin-top: 0.25rem;
 }
 
 .osc-section {
@@ -478,15 +509,84 @@ table.isolate {
   font-size: var(--osc-label);
 }
 
+/* Pierre Diffs syntax-highlighted code frame */
+.osc-code-frame {
+  border: 1px solid var(--osc-edge);
+  box-shadow: var(--osc-well);
+  background: var(--osc-paper);
+  overflow: hidden;
+}
+
+.osc-code-frame diffs-container {
+  display: block;
+  width: 100%;
+}
+
+/* System OS About dialog */
+dialog.osc-about-dialog {
+  width: min(31rem, 92vw);
+}
+
+.osc-about-body {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 1.25rem;
+  padding: 2rem 1.75rem 2.1rem;
+}
+
+.osc-about-logo-plate {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: #000000;
+  border: 1px solid var(--osc-edge);
+  box-shadow: var(--osc-bevel);
+  padding: 1rem 1.75rem;
+}
+
+.osc-about-logo {
+  display: block;
+  width: 216px;
+  height: auto;
+}
+
+.osc-about-lines {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: var(--osc-body);
+  line-height: 1.5;
+  max-width: 44ch;
+}
+
+.osc-about-lines p {
+  margin: 0;
+}
+
 .osc-footer {
   max-width: 960px;
   width: 100%;
   margin: 0 auto;
-  padding: 0 1rem 1.25rem 1rem;
+  padding: 0 1rem 1.5rem 1rem;
   display: flex;
-  justify-content: space-between;
+  justify-content: center;
   font-size: var(--osc-small);
   color: var(--osc-muted);
+}
+
+.osc-footer a {
+  color: var(--osc-muted);
+  text-decoration: none;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.osc-footer a:hover {
+  color: var(--osc-ink);
+  text-decoration: underline;
 }
 
 @media (max-width: 720px) {
@@ -504,5 +604,8 @@ table.isolate {
   }
   .osc-summary-meta {
     padding-left: calc(1ch + 0.5rem);
+  }
+  .osc-about-logo {
+    width: 148px;
   }
 }

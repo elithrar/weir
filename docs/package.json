@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "@fontsource/fira-mono": "^5.2.5",
+    "@pierre/diffs": "^1.7.3",
     "astro": "^5.16.0"
   }
 }

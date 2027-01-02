@@ -1,5 +1,6 @@
 ---
 import DocsLayout from "../layouts/DocsLayout.astro";
+import CodeBlock from "../components/CodeBlock.astro";
 
 const weirConfigExample = `{
   // Static boot config (restart required on change)
@@ -328,9 +329,12 @@ amp config model-providers add-router custom-url --workspace \\
     <p class="osc-kicker">a self-hosted LLM gateway with dynamic code execution</p>
     <h1>How Weir works</h1>
     <p class="osc-lead">
-      Most self-hosted LLM gateways make you pick between rigid built-in plugins or running custom
-      code inside the proxy itself. Weir runs hot-reloadable JS/TS interceptors in isolated workerd
-      sandboxes, while keeping your existing client credentials and streaming APIs intact.
+      Most self-hosted LLM gateways force a choice between rigid built-in plugins or running custom
+      code inside the proxy itself.
+    </p>
+    <p class="osc-lead">
+      Weir runs hot-reloadable JS/TS interceptors in isolated workerd sandboxes, while keeping your
+      existing client credentials and streaming APIs intact.
     </p>
   </header>
 
@@ -339,9 +343,10 @@ amp config model-providers add-router custom-url --workspace \\
     <div class="osc-section-head">
       <h2>1. Request Lifecycle</h2>
     </div>
+    <p>A native Blood binary owns ingress, routing, and metrics.</p>
     <p>
-      A native Blood binary owns ingress, routing, and metrics. Matched requests fan out into
-      inline interceptors and async taps.
+      Matched requests branch into isolated workerd hooks before and after calling your upstream
+      provider.
     </p>
 
     <div class="osc-flow-panel">
@@ -429,10 +434,10 @@ amp config model-providers add-router custom-url --workspace \\
     <div class="osc-section-head">
       <h2>2. Isolated, Hot-Swappable Interceptors</h2>
     </div>
+    <p>Dynamic interceptors are Weir's core feature.</p>
     <p>
-      Dynamic interceptors are Weir's core feature. Each hook runs in its own memory-capped V8
-      sandbox inside workerd and hot-swaps in milliseconds when you edit it, with no proxy restarts
-      and no dropped streams.
+      Each hook runs in its own memory-capped V8 sandbox inside workerd and hot-swaps in
+      milliseconds when you edit it, with no proxy restarts and no dropped streams.
     </p>
     <ul class="osc-list">
       <li><strong>Built for untrusted code</strong>: the sandbox isolates hooks from the gateway and from each other. A bad script cannot crash Weir, stall inference indefinitely, or read host credentials.</li>
@@ -481,7 +486,8 @@ amp config model-providers add-router custom-url --workspace \\
     <div class="osc-section-head">
       <h2>3. Configuration (<code>weir.jsonc</code>)</h2>
     </div>
-    <p>Everything is JSONC. No YAML, no TOML, no indentation-induced outages.</p>
+    <p>Everything is JSONC.</p>
+    <p>No YAML, no TOML, no indentation-induced outages.</p>
     <ul class="osc-list">
       <li><strong>Static boot settings</strong>: <code>server.listen</code>, <code>server.max_body_mb</code>, <code>workerd.*</code> CIDR denies, and <code>telemetry.*</code>.</li>
       <li><strong>Atomic hot-reloads</strong>: upstreams, <code>model_routes</code>, rules, and interceptor code swap live. Bad edits keep the last-known-good config running instead of paging you at 2 a.m.</li>
@@ -499,7 +505,7 @@ amp config model-providers add-router custom-url --workspace \\
         </span>
       </summary>
       <div class="osc-disclosure-body">
-        <pre><code>{weirConfigExample}</code></pre>
+        <CodeBlock name="weir.jsonc" lang="jsonc" code={weirConfigExample} />
       </div>
     </details>
 
@@ -515,7 +521,7 @@ amp config model-providers add-router custom-url --workspace \\
         </span>
       </summary>
       <div class="osc-disclosure-body">
-        <pre><code>{manifestExample}</code></pre>
+        <CodeBlock name="manifest.jsonc" lang="jsonc" code={manifestExample} />
       </div>
     </details>
   </section>
@@ -527,8 +533,11 @@ amp config model-providers add-router custom-url --workspace \\
     </div>
     <p>
       Write a hook once against normalized <code>CanonicalRequest</code> and
-      <code>CanonicalEvent</code> streams. It works identically across OpenAI Responses, Anthropic
-      Messages, Gemini, Vertex, Bedrock, and OpenCode, even when translating across providers.
+      <code>CanonicalEvent</code> streams.
+    </p>
+    <p>
+      It works identically across OpenAI Responses, Anthropic Messages, Gemini, Vertex, Bedrock,
+      and OpenCode, even when translating across providers.
     </p>
     <ul class="osc-list">
       <li><strong>Streaming lookahead</strong>: post hooks get a configurable sliding holdback window (64 bytes below) so secrets split across SSE chunks never slip through.</li>
@@ -547,7 +556,7 @@ amp config model-providers add-router custom-url --workspace \\
         </span>
       </summary>
       <div class="osc-disclosure-body">
-        <pre><code>{inlineTsExample}</code></pre>
+        <CodeBlock name="pii-redactor.ts" lang="ts" code={inlineTsExample} />
       </div>
     </details>
 
@@ -563,7 +572,7 @@ amp config model-providers add-router custom-url --workspace \\
         </span>
       </summary>
       <div class="osc-disclosure-body">
-        <pre><code>{tapTsExample}</code></pre>
+        <CodeBlock name="clef-olap-tap.ts" lang="ts" code={tapTsExample} />
       </div>
     </details>
 
@@ -579,7 +588,7 @@ amp config model-providers add-router custom-url --workspace \\
         </span>
       </summary>
       <div class="osc-disclosure-body">
-        <pre><code>{authTsExample}</code></pre>
+        <CodeBlock name="audit-token-exchange.ts" lang="ts" code={authTsExample} />
       </div>
     </details>
   </section>
@@ -589,13 +598,11 @@ amp config model-providers add-router custom-url --workspace \\
     <div class="osc-section-head">
       <h2>5. Pointing Clients at Weir</h2>
     </div>
+    <p>Your existing upstream keys keep working out of the box.</p>
     <p>
       Start <code>weir serve --config ./weir.jsonc</code> and point your client at
-      <code>http://127.0.0.1:8787</code>. Your existing upstream keys keep working out of the box.
-    </p>
-    <p>
-      Need gateway-level identity alongside pass-through? Send <code>x-weir-api-key</code> and Weir
-      strips it before calling the upstream.
+      <code>http://127.0.0.1:8787</code>. If you also need gateway-level identity alongside
+      pass-through, send <code>x-weir-api-key</code> and Weir strips it before calling the upstream.
     </p>
 
     <div class="osc-tabs-wrap" data-osc-tabs>
@@ -621,27 +628,27 @@ amp config model-providers add-router custom-url --workspace \\
       </div>
 
       <div class="osc-tabpanel" role="tabpanel" id="panel-codex" aria-labelledby="tab-codex">
-        <pre><code>{codexSnippet}</code></pre>
+        <CodeBlock name="codex.sh" lang="bash" code={codexSnippet} lineNumbers={false} />
       </div>
 
       <div class="osc-tabpanel" role="tabpanel" id="panel-claude" aria-labelledby="tab-claude" hidden>
-        <pre><code>{claudeSnippet}</code></pre>
+        <CodeBlock name="claude.sh" lang="bash" code={claudeSnippet} lineNumbers={false} />
       </div>
 
       <div class="osc-tabpanel" role="tabpanel" id="panel-opencode" aria-labelledby="tab-opencode" hidden>
-        <pre><code>{opencodeSnippet}</code></pre>
+        <CodeBlock name="opencode.json" lang="jsonc" code={opencodeSnippet} />
       </div>
 
       <div class="osc-tabpanel" role="tabpanel" id="panel-pi" aria-labelledby="tab-pi" hidden>
-        <pre><code>{piSnippet}</code></pre>
+        <CodeBlock name="models.json" lang="jsonc" code={piSnippet} />
       </div>
 
       <div class="osc-tabpanel" role="tabpanel" id="panel-gemini" aria-labelledby="tab-gemini" hidden>
-        <pre><code>{geminiCliSnippet}</code></pre>
+        <CodeBlock name="gemini.sh" lang="bash" code={geminiCliSnippet} lineNumbers={false} />
       </div>
 
       <div class="osc-tabpanel" role="tabpanel" id="panel-amp" aria-labelledby="tab-amp" hidden>
-        <pre><code>{ampSnippet}</code></pre>
+        <CodeBlock name="amp.sh" lang="bash" code={ampSnippet} lineNumbers={false} />
       </div>
     </div>
   </section>
@@ -651,10 +658,10 @@ amp config model-providers add-router custom-url --workspace \\
     <div class="osc-section-head">
       <h2>6. Built-In OTel Metrics (<code>/metrics</code>)</h2>
     </div>
+    <p>Blood wraps every hook automatically, so a slow inline script has nowhere to hide.</p>
     <p>
-      Blood wraps every hook automatically, so a slow inline script has nowhere to hide. Token
-      counters split by <code>auth_source</code> so billing stays accurate even on pass-through
-      routes:
+      Token counters split by <code>auth_source</code> so billing stays accurate even on
+      pass-through routes:
     </p>
 
     <div class="osc-table-wrap">

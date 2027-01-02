@@ -39,13 +39,13 @@ const ogImage = "https://weir.questionable.services/og.png";
     <meta name="twitter:image" content={ogImage} />
     <script is:inline>
       (() => {
-        try {
-          const saved = localStorage.getItem("weir-osc-mode");
-          const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-          if (saved === "dark" || (!saved && prefersDark)) {
-            document.documentElement.setAttribute("data-mode", "dark");
-          }
-        } catch {}
+        const mq = window.matchMedia("(prefers-color-scheme: dark)");
+        const sync = (dark) => {
+          if (dark) document.documentElement.setAttribute("data-mode", "dark");
+          else document.documentElement.removeAttribute("data-mode");
+        };
+        sync(mq.matches);
+        mq.addEventListener?.("change", (e) => sync(e.matches));
       })();
     </script>
   </head>
@@ -62,10 +62,25 @@ const ogImage = "https://weir.questionable.services/og.png";
           <img src="/weir-logo.svg" alt="weir" class="osc-logo-img" width="56" height="28" />
         </a>
         <div class="osc-top-controls">
-          <a class="osc-key" href="https://github.com/elithrar/weir" rel="noreferrer">GitHub ↗</a>
-          <button type="button" class="osc-key" id="osc-mode-toggle" aria-label="Toggle light and dark mode">
-            MODE
-          </button>
+          <a
+            class="osc-key osc-icon-key"
+            href="https://github.com/elithrar/weir"
+            rel="noreferrer"
+            aria-label="Weir on GitHub"
+            title="GitHub"
+          >
+            <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+              <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z" />
+            </svg>
+          </a>
+          <button
+            type="button"
+            class="osc-key osc-icon-key"
+            id="osc-about-open"
+            aria-label="About Weir"
+            aria-haspopup="dialog"
+            title="About Weir"
+          >?</button>
         </div>
       </div>
     </header>
@@ -77,29 +92,51 @@ const ogImage = "https://weir.questionable.services/og.png";
     </div>
 
     <footer class="osc-footer">
-      <span>weir · Blood + workerd · BSD-3-Clause</span>
-      <span>weir.questionable.services</span>
+      <a href="https://github.com/elithrar/weir" rel="noreferrer">github.com/elithrar/weir ↗</a>
     </footer>
+
+    <dialog id="osc-about-dialog" class="osc-dialog osc-about-dialog" aria-labelledby="osc-about-title">
+      <div class="osc-dialog-header">
+        <h2 id="osc-about-title" tabindex="-1">About Weir</h2>
+        <button
+          type="button"
+          class="osc-key osc-icon-key osc-dialog-close"
+          id="osc-about-close"
+          aria-label="Close dialog"
+        >×</button>
+      </div>
+      <div class="osc-dialog-body osc-about-body">
+        <div class="osc-about-logo-plate">
+          <img src="/weir-logo.svg" alt="weir" class="osc-about-logo" width="216" height="108" />
+        </div>
+        <div class="osc-about-lines">
+          <p><a href="https://github.com/elithrar/weir" rel="noreferrer">BSD-3-Clause license</a></p>
+          <p>weir is for self-hosting and is designed to be agent-friendly.</p>
+          <p>Built by <a href="https://twitter.com/elithrar" rel="noreferrer">Matt Silverlock</a>.</p>
+        </div>
+      </div>
+    </dialog>
 
     <script is:inline>
       (() => {
-        // Light/dark mode toggle
-        const btn = document.getElementById("osc-mode-toggle");
-        const root = document.documentElement;
-        const syncMode = () => {
-          const dark = root.getAttribute("data-mode") === "dark";
-          if (btn) btn.textContent = dark ? "LIGHT" : "DARK";
-        };
-        syncMode();
-        btn?.addEventListener("click", () => {
-          const next = root.getAttribute("data-mode") === "dark" ? "light" : "dark";
-          if (next === "dark") root.setAttribute("data-mode", "dark");
-          else root.removeAttribute("data-mode");
-          try { localStorage.setItem("weir-osc-mode", next); } catch {}
-          syncMode();
+        // System OS About dialog
+        const aboutDialog = document.getElementById("osc-about-dialog");
+        const aboutOpen = document.getElementById("osc-about-open");
+        const aboutClose = document.getElementById("osc-about-close");
+        const aboutTitle = document.getElementById("osc-about-title");
+
+        aboutOpen?.addEventListener("click", () => {
+          if (aboutDialog && typeof aboutDialog.showModal === "function") {
+            aboutDialog.showModal();
+            aboutTitle?.focus();
+          }
+        });
+        aboutClose?.addEventListener("click", () => aboutDialog?.close());
+        aboutDialog?.addEventListener("click", (e) => {
+          if (e.target === aboutDialog) aboutDialog.close();
         });
 
-        // Accessible Oscilloscope tab switcher (Codex / Claude / OpenCode)
+        // Accessible Oscilloscope tab switcher
         document.querySelectorAll("[data-osc-tabs]").forEach((container) => {
           const tabs = Array.from(container.querySelectorAll('[role="tab"]'));
           const panels = Array.from(container.querySelectorAll('[role="tabpanel"]'));
