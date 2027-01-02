@@ -764,6 +764,8 @@ test "config hardening rejects Cap'n Proto injection, symlink/mismatched interce
         let state = weir.proxy.load_state(cfg_file)?
         let sha1 = state.last_secrets_sha.clone()
         assert state.config.server.inline_budget_ms == 100
+        let slot = weir.proxy.new_state_slot(move state)
+        defer weir.proxy.release_state_slot(move slot)
 
         // Rotate secret file on disk and bump inline_budget_ms
         std.sys.Fs.write(sec_file, std.bytes.of_str("secret-v2"))?
@@ -772,9 +774,14 @@ test "config hardening rejects Cap'n Proto injection, symlink/mismatched interce
 
         let m = weir.telemetry.WeirMetrics.new()?
         defer m.close()
-        weir.proxy.try_hot_reload(mut state, m)
-        assert state.last_secrets_sha != sha1
-        assert state.config.server.inline_budget_ms == 250
+        weir.proxy.try_hot_reload_slot(slot, m)
+        let after = weir.proxy.acquire_snapshot(slot)
+        defer weir.proxy.release_shared_state(move after)
+        let (sha2, budget2) = std.sync.Shared.with<weir.proxy.GatewayState, (str, u64)>(after) { st =>
+            (st.last_secrets_sha.clone(), st.config.server.inline_budget_ms)
+        }
+        assert sha2 != sha1
+        assert budget2 == 250
     }
 }
 
@@ -821,4 +828,91 @@ test "provider-prefixed routes still match narrow route auth rules" {
 
     let prefixed = weir.rules.match_rules([auth_rule], "/openai/v1/responses", "openai", "gpt-5", ["default"])
     assert prefixed.auth_inline.len() == 1
+}
+
+test "refcounted GatewayState snapshots isolate in-flight reads across hot-reload and wipe JWT keys" {
+    provide { std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live } {
+        let pid = std.sys.Process.pid()
+        let base = "/tmp/weir-rcu-test-${pid}"
+        let hooks = "${base}/interceptors"
+        let jwt_file = "${base}/jwt.key"
+        let cfg_file = "${base}/weir.jsonc"
+        std.sys.Fs.make_dir_all(hooks)?
+        defer {
+            let _ = (try std.sys.Fs.remove(jwt_file)).ok()
+            let _ = (try std.sys.Fs.remove(cfg_file)).ok()
+        }
+
+        let secret_v1 = "v1-hs256-signing-secret-32-bytes-minimum!!"
+        let secret_v2 = "v2-hs256-rotated-secret-32-bytes-minimum!!"
+        std.sys.Fs.write(jwt_file, std.bytes.of_str(secret_v1))?
+        let cfg_v1 = "{\"server\":{\"interceptors_dir\":\"${hooks}\",\"inline_budget_ms\":100},\"auth\":{\"jwt_issuers\":[{\"issuer\":\"https://rcu.test\",\"algorithm\":\"HS256\",\"key_ref\":\"file:${jwt_file}\",\"audience\":\"weir\"}]},\"upstreams\":{\"openai\":{\"base_url\":\"https://api.openai.com\"}}}"
+        std.sys.Fs.write(cfg_file, std.bytes.of_str(cfg_v1))?
+
+        let state = weir.proxy.load_state(cfg_file)?
+        state.ipc_token = "ipc-token-must-survive-hot-reload-32-bytes"
+        state.audit_salt = "audit-salt-must-survive-reload!!"
+        state.listen_host = "127.0.0.1"
+
+        let slot = weir.proxy.new_state_slot(move state)
+        defer weir.proxy.release_state_slot(move slot)
+
+        // Hold an in-flight v1 snapshot before hot-reload
+        let snap_v1 = weir.proxy.acquire_snapshot(slot)
+        defer weir.proxy.release_shared_state(move snap_v1)
+
+        // Rotate JWT key file and bump inline_budget_ms on disk, then hot-reload
+        std.sys.Fs.write(jwt_file, std.bytes.of_str(secret_v2))?
+        let cfg_v2 = "{\"server\":{\"interceptors_dir\":\"${hooks}\",\"inline_budget_ms\":250},\"auth\":{\"jwt_issuers\":[{\"issuer\":\"https://rcu.test\",\"algorithm\":\"HS256\",\"key_ref\":\"file:${jwt_file}\",\"audience\":\"weir\"}]},\"upstreams\":{\"openai\":{\"base_url\":\"https://api.openai.com\"}}}"
+        std.sys.Fs.write(cfg_file, std.bytes.of_str(cfg_v2))?
+
+        let m = weir.telemetry.WeirMetrics.new()?
+        defer m.close()
+        weir.proxy.try_hot_reload_slot(slot, m)
+
+        let snap_v2 = weir.proxy.acquire_snapshot(slot)
+        defer weir.proxy.release_shared_state(move snap_v2)
+
+        // Mint tokens with v1 and v2 keys
+        let sk1 = jwt.SigningKey.hs256(std.bytes.of_str(secret_v1).view_of())?
+        defer sk1.wipe()
+        let sk2 = jwt.SigningKey.hs256(std.bytes.of_str(secret_v2).view_of())?
+        defer sk2.wipe()
+        let now: i64 = std.time.wall_ns() / 1_000_000_000
+        let claims = "{\"iss\":\"https://rcu.test\",\"aud\":\"weir\",\"sub\":\"rcu-user\",\"exp\":${now + 300}}"
+        let tok_v1 = jwt.sign_raw_payload(jwt.Header.new(.HS256), std.bytes.of_str(claims).view_of(), sk1)?
+        let tok_v2 = jwt.sign_raw_payload(jwt.Header.new(.HS256), std.bytes.of_str(claims).view_of(), sk2)?
+
+        // Held in-flight v1 snapshot stays consistent on v1 config & v1 JWT key
+        let v1_ok = std.sync.Shared.with<weir.proxy.GatewayState, bool>(snap_v1) { st =>
+            st.config.server.inline_budget_ms == 100
+                && weir.auth.resolve_jwt_principal_cached(tok_v1, st.jwt_issuers).is_some()
+                && weir.auth.resolve_jwt_principal_cached(tok_v2, st.jwt_issuers).is_none()
+        }
+        assert v1_ok
+
+        // New v2 snapshot reflects rotated JWT key, new budget, and preserves runtime tokens
+        let v2_ok = std.sync.Shared.with<weir.proxy.GatewayState, bool>(snap_v2) { st =>
+            st.config.server.inline_budget_ms == 250
+                && st.ipc_token == "ipc-token-must-survive-hot-reload-32-bytes"
+                && st.audit_salt == "audit-salt-must-survive-reload!!"
+                && st.listen_host == "127.0.0.1"
+                && weir.auth.resolve_jwt_principal_cached(tok_v2, st.jwt_issuers).is_some()
+                && weir.auth.resolve_jwt_principal_cached(tok_v1, st.jwt_issuers).is_none()
+        }
+        assert v2_ok
+
+        // Direct wipe_state check: every JWT key byte is overwritten with zero
+        let wipe_target = weir.proxy.load_state(cfg_file)?
+        assert wipe_target.jwt_issuers.len() == 1
+        assert wipe_target.jwt_issuers[0].key_bytes.len() > 0
+        weir.proxy.wipe_state(mut wipe_target)
+        let all_zero: bool = true
+        for b in wipe_target.jwt_issuers[0].key_bytes {
+            if b != 0u8 {
+                all_zero = false
+            }
+        }
+        assert all_zero
+    }
 }

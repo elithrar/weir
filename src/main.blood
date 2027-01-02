@@ -2,7 +2,7 @@ namespace weir
 
 /// HTTP App layer bridging Blood's `http.App` service to Weir's shared state and metrics.
 layer WeirApp(
-    shared_state: std.sync.Shared<std.sync.Mutex<weir.proxy.GatewayState>>,
+    shared_state: std.sync.Shared<std.sync.Mutex<std.sync.Shared<weir.proxy.GatewayState>>>,
     shared_metrics: weir.telemetry.WeirMetrics,
 ): http.App needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -41,8 +41,23 @@ layer WeirApp(
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        let snapshot = shared_state.with_mutex { mut st => st.clone() }
-        weir.proxy.handle_request(req, snapshot, shared_metrics)
+        // Fast-path health check without touching the state mutex or snapshot refcount.
+        let path_bytes = req.path()
+        if path_bytes.len() == 8 {
+            let path_s = std.text.from_utf8_slice(path_bytes) catch {
+                std.Malformed { .. } => return http.Response.text(400, "{\"error\":{\"code\":\"invalid_path\",\"message\":\"Invalid UTF-8 request path\"}}")
+                    .with_content_type("application/json")
+            }
+            if path_s == "/healthz" {
+                return http.Response.text(200, "{\"status\":\"ok\",\"service\":\"weir\"}")
+                    .with_content_type("application/json")
+            }
+        }
+        let snap = weir.proxy.acquire_snapshot(shared_state)
+        defer weir.proxy.release_shared_state(move snap)
+        std.sync.Shared.with<weir.proxy.GatewayState, http.Response>(snap) { st =>
+            weir.proxy.handle_request(req, st, shared_metrics)
+        }
     }
 }
 
@@ -184,6 +199,7 @@ priv fn run_cli() needs { std.sys.Host, http.Client, crypto.Crypto } fails { wei
 
     if cmd == "check" {
         let state = weir.proxy.load_state(cfg_path)?
+        defer weir.proxy.wipe_state(mut state)
         let n_up = state.config.upstreams.len()
         let n_rules = state.config.rules.len()
         let n_hooks = state.interceptors.len()
@@ -194,6 +210,7 @@ priv fn run_cli() needs { std.sys.Host, http.Client, crypto.Crypto } fails { wei
 
     if cmd == "emit-capnp" {
         let state = weir.proxy.load_state(cfg_path)?
+        defer weir.proxy.wipe_state(mut state)
         let disp = resolve_dispatcher_path(cfg_path, state.config.workerd.dispatcher_path)?
         let capnp = weir.workerd.generate_capnp(state.config, disp)
         std.sys.Stdio.write_out(std.bytes.of_str(capnp).view_of())?
@@ -201,11 +218,6 @@ priv fn run_cli() needs { std.sys.Host, http.Client, crypto.Crypto } fails { wei
     }
 
     if cmd == "serve" {
-        let state = weir.proxy.load_state(cfg_path)?
-        let (listen_host, listen_port) = weir.config.parse_host_port(state.config.server.listen)?
-        let run_external = cli.external || state.config.workerd.external
-        let has_interceptors = state.interceptors.len() > 0
-
         // Provision keyed audit salt for `upstream_user_hash` (persisted via WEIR_AUDIT_SALT or ephemeral CSPRNG)
         let env_salt = std.sys.Env.var("WEIR_AUDIT_SALT") ?? ""
         let audit_salt = if env_salt.len() >= 16 {
@@ -214,15 +226,28 @@ priv fn run_cli() needs { std.sys.Host, http.Client, crypto.Crypto } fails { wei
             weir.workerd.generate_random_token()?
         }
 
-        // Provision >= 32-char IPC bearer token for authenticating Blood <-> workerd calls
+        // Validate WEIR_IPC_TOKEN control characters before loading any secrets from disk
         let env_ipc = std.sys.Env.var("WEIR_IPC_TOKEN") ?? ""
         if env_ipc.contains("\r") || env_ipc.contains("\n") || env_ipc.contains("\0") {
             fail weir.config.ConfigError {
                 message: "WEIR_IPC_TOKEN must not contain newline or NUL control characters",
             }
         }
+
+        let state = weir.proxy.load_state(cfg_path)?
+        let (listen_host, listen_port) = weir.config.parse_host_port(state.config.server.listen) catch {
+            weir.config.ConfigError { message } => {
+                weir.proxy.wipe_state(mut state)
+                fail weir.config.ConfigError { message: move message }
+            }
+        }
+        let run_external = cli.external || state.config.workerd.external
+        let has_interceptors = state.interceptors.len() > 0
+
+        // Provision >= 32-char IPC bearer token for authenticating Blood <-> workerd calls
         let ipc_token = if run_external {
             if has_interceptors && env_ipc.len() < 32 {
+                weir.proxy.wipe_state(mut state)
                 fail weir.config.ConfigError {
                     message: "external workerd mode requires WEIR_IPC_TOKEN (>= 32 chars) to authenticate IPC",
                 }
@@ -231,28 +256,45 @@ priv fn run_cli() needs { std.sys.Host, http.Client, crypto.Crypto } fails { wei
         } else if env_ipc.len() >= 32 {
             move env_ipc
         } else {
-            weir.workerd.generate_random_token()?
+            weir.workerd.generate_random_token() catch {
+                e => {
+                    weir.proxy.wipe_state(mut state)
+                    fail e
+                }
+            }
         }
 
         state.audit_salt = move audit_salt
         state.ipc_token = ipc_token.clone()
         state.listen_host = listen_host.clone()
 
+        let max_body_bytes: u64 = state.config.server.max_body_mb * 1024 * 1024
+        let workerd_binary = state.config.workerd.binary.clone()
+        let workerd_addr = state.config.server.workerd_addr.clone()
+        let workerd_disp_cfg = state.config.workerd.dispatcher_path.clone()
         let pid = std.sys.Process.pid()
         let staged_disp = ".weir.${pid}.dispatcher.js.tmp"
         let capnp_path = ".weir.${pid}.workerd.capnp.tmp"
-        let staged_files: bool = false
+        let staged_capnp = if !run_external && has_interceptors {
+            weir.workerd.generate_capnp(state.config, staged_disp)
+        } else {
+            ""
+        }
 
+        // Move state into the refcounted slot right away so every subsequent startup or
+        // runtime exit path is guaranteed to zeroize JWT signing keys on release.
+        let shared_state = weir.proxy.new_state_slot(move state)
+        defer weir.proxy.release_state_slot(move shared_state)
+
+        let staged_files: bool = false
         let child_opt: Option<std.sys.IoChild> = if !run_external && has_interceptors {
-            let disp = resolve_dispatcher_path(cfg_path, state.config.workerd.dispatcher_path)?
+            let disp = resolve_dispatcher_path(cfg_path, workerd_disp_cfg)?
             let disp_src = std.sys.Fs.read_text(disp)?
             std.sys.Fs.write(staged_disp, std.bytes.of_str(disp_src))?
-
-            let capnp = weir.workerd.generate_capnp(state.config, staged_disp)
-            std.sys.Fs.write(capnp_path, std.bytes.of_str(capnp))?
+            std.sys.Fs.write(capnp_path, std.bytes.of_str(staged_capnp))?
             staged_files = true
 
-            let wcmd = std.sys.command(state.config.workerd.binary)
+            let wcmd = std.sys.command(workerd_binary)
             wcmd.args.push("serve")
             wcmd.args.push("--experimental")
             if cli.debug_workerd {
@@ -268,8 +310,13 @@ priv fn run_cli() needs { std.sys.Host, http.Client, crypto.Crypto } fails { wei
                 reset_sigpipe: true,
                 detached: false,
             }
-            let child = std.sys.spawn_io(wcmd, spawn_opts)?
-            std.sys.Stdio.eprintln("[weir] supervised workerd started (pid=${child.pid()}, ipc=${state.config.server.workerd_addr})")
+            let child = std.sys.spawn_io(wcmd, spawn_opts) catch {
+                e => {
+                    cleanup_workerd(.None, staged_files, staged_disp, capnp_path)
+                    fail e
+                }
+            }
+            std.sys.Stdio.eprintln("[weir] supervised workerd started (pid=${child.pid()}, ipc=${workerd_addr})")
             .Some(move child)
         } else {
             .None
@@ -279,17 +326,13 @@ priv fn run_cli() needs { std.sys.Host, http.Client, crypto.Crypto } fails { wei
         let m = weir.telemetry.WeirMetrics.new()?
         defer m.close()
 
-        let max_body_bytes: u64 = state.config.server.max_body_mb * 1024 * 1024
-        let shared_state = std.sync.Shared.new_mutex(move state)
-        defer std.sync.Shared.release_mutex(move shared_state)
-
         let app_state = shared_state.share()
-        defer std.sync.Shared.release_mutex(move app_state)
+        defer weir.proxy.release_state_slot(move app_state)
         let app_metrics = m.share()
         defer app_metrics.close()
 
         let tick_state = shared_state.share()
-        defer std.sync.Shared.release_mutex(move tick_state)
+        defer weir.proxy.release_state_slot(move tick_state)
         let tick_metrics = m.share()
         defer tick_metrics.close()
 
@@ -312,9 +355,7 @@ priv fn run_cli() needs { std.sys.Host, http.Client, crypto.Crypto } fails { wei
             WeirApp(app_state, app_metrics),
         } {
             http.serve_with(listen_port, opts) { _tick =>
-                tick_state.with_mutex { mut st =>
-                    weir.proxy.try_hot_reload(mut st, tick_metrics)
-                }
+                weir.proxy.try_hot_reload_slot(tick_state, tick_metrics)
                 http.TickAction.Continue
             }?
         }

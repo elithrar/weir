@@ -102,7 +102,28 @@ async function main() {
   });
 
   // 2. Mock ClickHouse / OLAP HTTP sink for async tap & EgressProxy tests
+  let zombieSecondHits = 0;
   const olap = await startServer((req, res) => {
+    const parsedUrl = new URL(req.url, "http://127.0.0.1");
+    if (parsedUrl.pathname === "/slow") {
+      const delayMs = Math.min(1000, Math.max(0, Number(parsedUrl.searchParams.get("ms") || 80)));
+      setTimeout(() => {
+        res.writeHead(200);
+        res.end("slow-ok");
+      }, delayMs);
+      return;
+    }
+    if (parsedUrl.pathname === "/fast") {
+      res.writeHead(200);
+      res.end("fast-ok");
+      return;
+    }
+    if (parsedUrl.pathname === "/zombie-second") {
+      zombieSecondHits += 1;
+      res.writeHead(200);
+      res.end("zombie-ok");
+      return;
+    }
     let body = "";
     req.on("data", (c) => (body += c));
     req.on("end", () => {
@@ -883,6 +904,135 @@ async function main() {
     assert.equal(postAbortJson.abort_status, 451);
     assert.equal(postAbortJson.abort_code, "pii_abort");
 
+    // S9 (Strict per-invocation EgressProxy budget isolation under concurrency & timeout):
+    const egressIsoStep = {
+      name: "egress-concurrency-iso",
+      mode: "inline",
+      timeout_ms: 400,
+      failure: "fail_closed",
+      code_sha256: "eiso1",
+      manifest_sha256: "eisom1",
+      secrets_sha256: "",
+      code: `export default {
+        async onPreInference(req, ctx) {
+          if (req.input_text === "greedy") {
+            const r1 = await fetch("${olap.url}/slow?ms=90");
+            const r2 = await fetch("${olap.url}/fast");
+            return ctx.mutate({ input_text: JSON.stringify([r1.status, r2.status]) });
+          }
+          if (req.input_text === "zombie") {
+            await fetch("${olap.url}/slow?ms=120");
+            await fetch("${olap.url}/zombie-second");
+            return ctx.pass();
+          }
+          const r1 = await fetch("${olap.url}/slow?ms=60");
+          return ctx.mutate({ input_text: JSON.stringify([r1.status]) });
+        }
+      };`,
+      manifest: {
+        name: "egress-concurrency-iso",
+        entry: "index.js",
+        stages: ["pre"],
+        capabilities: {
+          mutate: true,
+          http: {
+            enabled: true,
+            allow_inline: true,
+            allow_http: true,
+            allowed_methods: ["GET"],
+            allowed_hosts: [`127.0.0.1:${olap.port}`],
+            max_requests: 1,
+            timeout_ms: 350,
+          },
+          crypto: { enabled: false },
+        },
+      },
+      host_secrets: {},
+      host_keys: {},
+    };
+
+    const dispatchPreStep = (inputText, stepOverrides = {}) =>
+      fetch(`${workerdUrl}/dispatch/pre`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${ipcToken}` },
+        body: JSON.stringify({
+          request: {
+            route: "/v1/responses",
+            upstream: "openai",
+            protocol: "openai_responses",
+            model: "gpt-5",
+            stream: false,
+            input_text: inputText,
+            raw_body: "{}",
+          },
+          principal: { user: "alice", groups: ["default"], key_fingerprint: "", auth_source: "passthrough", upstream_user_hash: "" },
+          inline_budget_ms: 500,
+          inline_steps: [{ ...egressIsoStep, ...stepOverrides }],
+          tap_steps: [],
+        }),
+      }).then((r) => r.json());
+
+    // S9a: Greedy and polite requests overlap on the same interceptor with max_requests=1.
+    // Greedy MUST get [200, 429] and polite MUST get [200] (no cross-request budget stealing).
+    const [greedyJson, politeJson] = await Promise.all([
+      dispatchPreStep("greedy"),
+      dispatchPreStep("polite"),
+    ]);
+    assert.equal(greedyJson.action, "mutate", `S9a greedy failed: ${JSON.stringify(greedyJson)}`);
+    assert.equal(politeJson.action, "mutate", `S9a polite failed: ${JSON.stringify(politeJson)}`);
+    assert.deepEqual(JSON.parse(greedyJson.mutated_input_text), [200, 429], "Greedy request stole polite request's egress slot!");
+    assert.deepEqual(JSON.parse(politeJson.mutated_input_text), [200], "Polite request lost its egress slot to concurrent caller!");
+
+    // S9b: Timed-out zombie invocation must NOT steal a concurrent request's egress slot.
+    const zombiePromise = dispatchPreStep("zombie", { timeout_ms: 40 });
+    await new Promise((r) => setTimeout(r, 50));
+    const concurrentAfterTimeout = await dispatchPreStep("polite");
+    const zombieJson = await zombiePromise;
+    assert.equal(zombieJson.action, "reject", `Expected zombie timeout reject, got: ${JSON.stringify(zombieJson)}`);
+    assert.equal(zombieJson.status, 503);
+    assert.equal(concurrentAfterTimeout.action, "mutate");
+    assert.deepEqual(JSON.parse(concurrentAfterTimeout.mutated_input_text), [200]);
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(zombieSecondHits, 0, "Timed-out zombie invocation bypassed deleted invocation budget!");
+
+    // S10 (Strict per-invocation TelemetryBinding max_custom_metrics isolation on cached http.enabled=false isolate):
+    const telIsoStep = {
+      name: "telemetry-concurrency-iso",
+      mode: "inline",
+      timeout_ms: 250,
+      failure: "fail_closed",
+      code_sha256: "tiso1",
+      manifest_sha256: "tisom1",
+      secrets_sha256: "",
+      code: `export default {
+        async onPreInference(req, ctx, env) {
+          await env.TELEMETRY.metric("iso_probe", 1, { req: req.input_text, seq: 1 });
+          await ctx.telemetry.metric("iso_probe", 1, { req: req.input_text, seq: 2 });
+          await ctx.telemetry.metric("iso_probe", 1, { req: req.input_text, seq: 3 });
+          return ctx.pass();
+        }
+      };`,
+      manifest: {
+        name: "telemetry-concurrency-iso",
+        entry: "index.js",
+        stages: ["pre"],
+        capabilities: {
+          telemetry: { logs: true, otel: true, max_custom_metrics: 1 },
+          mutate: false,
+          http: { enabled: false },
+          crypto: { enabled: false },
+        },
+      },
+      host_secrets: {},
+      host_keys: {},
+    };
+    const [telA, telB] = await Promise.all([
+      dispatchPreStep("reqA", telIsoStep),
+      dispatchPreStep("reqB", telIsoStep),
+    ]);
+    assert.equal(telA.action, "pass", `S10 reqA failed: ${JSON.stringify(telA)}`);
+    assert.equal(telB.action, "pass", `S10 reqB failed: ${JSON.stringify(telB)}`);
+
     // Test D: Built-in Prometheus/OTel metrics wrapper + bounded model cardinality
     const metricsRes = await fetch(`${weirUrl}/metrics`);
     assert.equal(metricsRes.status, 200);
@@ -895,11 +1045,21 @@ async function main() {
     assert.ok(prom.includes('auth_source="exchange"'), "Missing exchange billing tag");
     assert.ok(prom.includes('model="gpt-*"'), "Expected bounded model pattern label 'gpt-*' in /metrics");
 
-    // Verify TelemetryBinding logs scrubbed secrets in workerd stderr/stdout
+    // Verify TelemetryBinding logs scrubbed secrets and isolated concurrent metric budgets
     await new Promise((r) => setTimeout(r, 150));
     assert.ok(!weirLogs.includes("sk-leaked-in-log-99999999"), "Unredacted bearer token found in logs!");
     assert.ok(!weirLogs.includes("sk-field-secret-12345678"), "Unredacted authorization field found in logs!");
     assert.ok(!weirLogs.includes("sk-leaked-in-exc-99999999"), "Unredacted exception token found in logs!");
+    const isoMetricEvents = weirLogs
+      .split("\n")
+      .map((line) => {
+        try { return JSON.parse(line); } catch { return null; }
+      })
+      .filter((ev) => ev && ev.event === "weir.interceptor.custom_metric" && ev.name === "weir.interceptor.custom.iso_probe");
+    const reqAMetrics = isoMetricEvents.filter((ev) => ev.labels?.req === "reqA");
+    const reqBMetrics = isoMetricEvents.filter((ev) => ev.labels?.req === "reqB");
+    assert.equal(reqAMetrics.length, 1, `Expected exactly 1 metric for reqA (max_custom_metrics=1), got ${reqAMetrics.length}`);
+    assert.equal(reqBMetrics.length, 1, `Expected exactly 1 metric for reqB (max_custom_metrics=1), got ${reqBMetrics.length}`);
 
     console.log("PASS: All Weir + workerd end-to-end and security regression tests passed!");
     console.log(`  - Inline pre+post cross-chunk PII redaction verified (holdback_bytes=64)`);
@@ -913,6 +1073,7 @@ async function main() {
     console.log(`  - Auth hook mutate:false + default-deny raw credential visibility verified`);
     console.log(`  - ESM __lockdown.js top-level globalThis.crypto masking verified`);
     console.log(`  - EgressProxy HTTPS-only, strict host/port, no credentials over HTTP, and 429 budget verified`);
+    console.log(`  - Concurrent & timed-out-zombie per-invocation egress + telemetry budget isolation verified`);
     console.log(`  - CryptoBinding 128-bit tokenize domain separation + constant-time verifyHmac verified`);
     console.log(`  - Opaque 503 error responses + TelemetryBinding log redaction + bounded /metrics verified`);
   } finally {

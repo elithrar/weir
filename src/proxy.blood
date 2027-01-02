@@ -86,32 +86,80 @@ pub fn load_state(config_path: str) -> GatewayState needs { std.sys.Env, std.sys
     }
 }
 
-/// Checks disk for config, interceptor, or `file:*` secret changes and atomically updates `state`
-/// if valid. Retains previous known-good config and keys on validation failure.
-pub fn try_hot_reload(mut state: GatewayState, m: weir.telemetry.WeirMetrics) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+/// Zeroizes secret JWT signing key material inside a `GatewayState` before drop.
+pub fn wipe_state(mut state: GatewayState) {
+    let i: u64 = 0
+    while i < state.jwt_issuers.len() {
+        std.crypto.Wipe.wipe_in_place(mut state.jwt_issuers[i].key_bytes)
+        i += 1
+    }
+}
+
+/// Wraps an immutable `GatewayState` generation in an atomic refcounted `Shared` handle.
+pub fn new_shared_state(move state: GatewayState) -> std.sync.Shared<GatewayState> {
+    std.sync.Shared.new<GatewayState>(move state)
+}
+
+/// Releases one reference to a `GatewayState` snapshot, wiping JWT key bytes when the
+/// last reference drops (`1 -> 0`).
+pub fn release_shared_state(move s: std.sync.Shared<GatewayState>) {
+    std.sync.Shared.release_with<GatewayState>(move s) { move st =>
+        wipe_state(mut st)
+    }
+}
+
+/// Wraps the active `Shared<GatewayState>` handle in a mutex slot for O(1) read snapshots
+/// and atomic RCU-style hot-reload swaps.
+pub fn new_state_slot(move state: GatewayState) -> std.sync.Shared<std.sync.Mutex<std.sync.Shared<GatewayState>>> {
+    let snap = new_shared_state(move state)
+    std.sync.Shared.new_mutex<std.sync.Shared<GatewayState>>(move snap)
+}
+
+/// Releases one reference to the state slot mutex, releasing and wiping the inner snapshot
+/// when the final slot reference drops.
+pub fn release_state_slot(move slot: std.sync.Shared<std.sync.Mutex<std.sync.Shared<GatewayState>>>) {
+    std.sync.Shared.release_mutex_with<std.sync.Shared<GatewayState>>(move slot) { move cur =>
+        release_shared_state(move cur)
+    }
+}
+
+/// Acquires an O(1) refcounted snapshot of the active `GatewayState` without deep-cloning
+/// config, interceptors, or raw JWT signing key bytes.
+pub fn acquire_snapshot(
+    slot: std.sync.Shared<std.sync.Mutex<std.sync.Shared<GatewayState>>>,
+) -> std.sync.Shared<GatewayState> {
+    slot.with_mutex { mut cur => cur.share() }
+}
+
+/// Checks disk for config, interceptor, or `file:*` secret changes against read-only `state`
+/// and constructs a validated next `GatewayState` generation without holding any lock.
+priv fn build_hot_reload_state(
+    state: GatewayState,
+    m: weir.telemetry.WeirMetrics,
+) -> Option<GatewayState> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let raw_cfg = std.sys.Fs.read_text(state.config_path) catch {
-        std.sys.IoError { .. } => return
-        std.Malformed { .. } => return
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
     }
     let new_cfg_sha = weir.config.sha256_hex(raw_cfg)
     let dir = resolve_interceptors_dir(state.config_path, state.config.server.interceptors_dir)
     let probe_loaded = weir.config.load_interceptors_dir(dir) catch {
         std.sys.IoError { .. } => {
             m.reload_errors.inc()
-            return
+            return .None
         }
         std.Malformed { .. } => {
             m.reload_errors.inc()
-            return
+            return .None
         }
         std.json.Bad { .. } => {
             m.reload_errors.inc()
-            return
+            return .None
         }
         weir.config.ConfigError { message } => {
             m.reload_errors.inc()
             std.sys.Stdio.eprintln("[weir] hot-reload rejected: ${message}")
-            return
+            return .None
         }
     }
     let new_i_sha = interceptors_fingerprint(probe_loaded)
@@ -119,19 +167,19 @@ pub fn try_hot_reload(mut state: GatewayState, m: weir.telemetry.WeirMetrics) ne
     if new_cfg_sha == state.last_config_sha
         && new_i_sha == state.last_interceptors_sha
         && cur_sec_sha == state.last_secrets_sha {
-        return
+        return .None
     }
 
     let new_cfg = weir.config.parse_config(raw_cfg) catch {
         std.Malformed { .. } => {
             m.reload_errors.inc()
             std.sys.Stdio.eprintln("[weir] hot-reload rejected: malformed JSONC")
-            return
+            return .None
         }
         std.json.Bad { .. } => {
             m.reload_errors.inc()
             std.sys.Stdio.eprintln("[weir] hot-reload rejected: invalid JSON schema")
-            return
+            return .None
         }
     }
 
@@ -147,14 +195,14 @@ pub fn try_hot_reload(mut state: GatewayState, m: weir.telemetry.WeirMetrics) ne
         m.reload_errors.inc()
         let joined = std.text.join(errs, "; ")
         std.sys.Stdio.eprintln("[weir] hot-reload rejected (keeping previous config): ${joined}")
-        return
+        return .None
     }
 
     let new_jwt_issuers = weir.auth.load_jwt_issuers(new_cfg.auth.jwt_issuers) catch {
         weir.config.ConfigError { message } => {
             m.reload_errors.inc()
             std.sys.Stdio.eprintln("[weir] hot-reload rejected (keeping previous JWT keys): ${message}")
-            return
+            return .None
         }
     }
 
@@ -180,18 +228,39 @@ pub fn try_hot_reload(mut state: GatewayState, m: weir.telemetry.WeirMetrics) ne
         interceptor_grants: new_cfg.interceptor_grants.clone(),
     }
     let new_sec_sha = weir.config.secrets_fingerprint(merged)
-    let ji: u64 = 0
-    while ji < state.jwt_issuers.len() {
-        std.crypto.Wipe.wipe_in_place(mut state.jwt_issuers[ji].key_bytes)
-        ji += 1
+    .Some(GatewayState {
+        config_path: state.config_path.clone(),
+        config: move merged,
+        interceptors: move probe_loaded,
+        jwt_issuers: move new_jwt_issuers,
+        last_config_sha: move new_cfg_sha,
+        last_interceptors_sha: move new_i_sha,
+        last_secrets_sha: move new_sec_sha,
+        ipc_token: state.ipc_token.clone(),
+        audit_salt: state.audit_salt.clone(),
+        listen_host: state.listen_host.clone(),
+    })
+}
+
+/// Performs lock-free disk reload/validation and atomically swaps the active `Shared<GatewayState>`
+/// pointer under the slot mutex, wiping old JWT keys once the final reference drops.
+pub fn try_hot_reload_slot(
+    slot: std.sync.Shared<std.sync.Mutex<std.sync.Shared<GatewayState>>>,
+    m: weir.telemetry.WeirMetrics,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let snap = acquire_snapshot(slot)
+    let next_opt = std.sync.Shared.with<GatewayState, Option<GatewayState>>(snap) { st =>
+        build_hot_reload_state(st, m)
     }
-    state.config = move merged
-    state.interceptors = move probe_loaded
-    state.jwt_issuers = move new_jwt_issuers
-    state.last_config_sha = move new_cfg_sha
-    state.last_interceptors_sha = move new_i_sha
-    state.last_secrets_sha = move new_sec_sha
-    std.sys.Stdio.eprintln("[weir] hot-reloaded config, interceptors, and file secrets cleanly")
+    release_shared_state(move snap)
+    if next_opt is .Some(next_state) {
+        let next_snap = new_shared_state(move next_state)
+        let prev_snap = slot.with_mutex { mut cur =>
+            std.mem.replace(mut cur, move next_snap)
+        }
+        release_shared_state(move prev_snap)
+        std.sys.Stdio.eprintln("[weir] hot-reloaded config, interceptors, and file secrets cleanly")
+    }
 }
 
 /// Main HTTP request handler for Weir inference proxy, pass-through, and observability endpoints.

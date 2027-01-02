@@ -1,6 +1,6 @@
 {
   "name": "@weir/sdk",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Lightweight runtime helpers and TypeScript definitions for authoring Weir Dynamic Worker interceptors.",
   "license": "BSD-3-Clause",
   "type": "module",

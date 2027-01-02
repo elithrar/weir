@@ -49,45 +49,37 @@ function redactValue(val, depth = 0) {
   return out;
 }
 
-// Per-invocation budget tracking so WorkerLoader isolate reuse does not leak counters across requests.
+// Strict per-invocation budget tracking keyed by a unique invocationId (UUID).
+// Prevents concurrent invocations or timed-out zombie tasks from sharing or stealing budgets.
 const invocationBudgets = new Map();
 
-function beginInvocationBudget(budgetKey, maxEgress, maxMetrics) {
-  const entry = invocationBudgets.get(budgetKey) || {
-    active: 0,
-    egressRemaining: 0,
-    metricsRemaining: 0,
-  };
-  entry.active += 1;
-  entry.egressRemaining += maxEgress;
-  entry.metricsRemaining += maxMetrics;
-  invocationBudgets.set(budgetKey, entry);
+function normalizeBudgetLimit(raw, fallback) {
+  if (raw === undefined || raw === null) return fallback;
+  const n = Math.floor(Number(raw));
+  return Number.isFinite(n) && n >= 0 ? n : 0;
 }
 
-function endInvocationBudget(budgetKey, maxEgress, maxMetrics) {
-  const entry = invocationBudgets.get(budgetKey);
-  if (!entry) return;
-  entry.active -= 1;
-  if (entry.active <= 0) {
-    invocationBudgets.delete(budgetKey);
-  } else {
-    entry.egressRemaining = Math.min(entry.egressRemaining, entry.active * maxEgress);
-    entry.metricsRemaining = Math.min(entry.metricsRemaining, entry.active * maxMetrics);
-  }
+function beginInvocationBudget(invocationId, maxEgress, maxMetrics) {
+  invocationBudgets.set(invocationId, {
+    egressRemaining: maxEgress,
+    metricsRemaining: maxMetrics,
+  });
 }
 
-function consumeEgressBudget(budgetKey) {
-  const entry = invocationBudgets.get(budgetKey);
-  if (!entry) return false;
-  if (entry.egressRemaining <= 0) return false;
+function endInvocationBudget(invocationId) {
+  invocationBudgets.delete(invocationId);
+}
+
+function consumeEgressBudget(invocationId) {
+  const entry = invocationBudgets.get(invocationId);
+  if (!entry || entry.egressRemaining <= 0) return false;
   entry.egressRemaining -= 1;
   return true;
 }
 
-function consumeMetricBudget(budgetKey) {
-  const entry = invocationBudgets.get(budgetKey);
-  if (!entry) return false;
-  if (entry.metricsRemaining <= 0) return false;
+function consumeMetricBudget(invocationId) {
+  const entry = invocationBudgets.get(invocationId);
+  if (!entry || entry.metricsRemaining <= 0) return false;
   entry.metricsRemaining -= 1;
   return true;
 }
@@ -166,7 +158,7 @@ function hexToBytes(hex) {
  */
 export class EgressProxy extends WorkerEntrypoint {
   async fetch(request) {
-    const { interceptorId, policy, mode, secrets, budgetKey } = this.ctx.props;
+    const { interceptorId, policy, mode, secrets, invocationId } = this.ctx.props;
     const url = new URL(request.url);
     const method = request.method.toUpperCase();
     const hostname = url.hostname.toLowerCase();
@@ -249,8 +241,8 @@ export class EgressProxy extends WorkerEntrypoint {
       );
     }
 
-    const maxReqs = policy.max_requests ?? 2;
-    if (!consumeEgressBudget(budgetKey)) {
+    const maxReqs = normalizeBudgetLimit(policy.max_requests, 2);
+    if (!consumeEgressBudget(invocationId)) {
       return new Response(
         JSON.stringify({ error: "egress_denied", reason: `max_requests (${maxReqs}) exceeded` }),
         { status: 429, headers: { "content-type": "application/json" } },
@@ -349,9 +341,9 @@ export class TelemetryBinding extends WorkerEntrypoint {
   }
 
   async metric(name, value, labels = {}) {
-    const { interceptorId, version, policy, budgetKey } = this.ctx.props;
+    const { interceptorId, version, policy, invocationId } = this.ctx.props;
     if (!policy || !policy.otel) return;
-    if (!consumeMetricBudget(budgetKey)) return;
+    if (!consumeMetricBudget(invocationId)) return;
     console.log(JSON.stringify({
       event: "weir.interceptor.custom_metric",
       name: `weir.interceptor.custom.${String(name)}`,
@@ -520,29 +512,38 @@ function makeCtx(meta, env) {
 }
 
 export class WeirHookEntrypoint extends WorkerEntrypoint {
-  async runAuth(payload) {
+  #callEnv(telemetryBinding) {
+    const out = { TELEMETRY: telemetryBinding || this.env.TELEMETRY };
+    if (this.env.CRYPTO !== undefined) out.CRYPTO = this.env.CRYPTO;
+    return out;
+  }
+
+  async runAuth(payload, telemetryBinding) {
     const fn = typeof userMod?.onAuth === "function" ? userMod.onAuth : null;
     if (!fn) return { decision: "abstain" };
-    return await fn(payload, makeCtx({ stage: "auth" }, this.env), this.env);
+    const callEnv = this.#callEnv(telemetryBinding);
+    return await fn(payload, makeCtx({ stage: "auth" }, callEnv), callEnv);
   }
 
-  async runPre(payload) {
+  async runPre(payload, telemetryBinding) {
     const fn = typeof userMod?.onPreInference === "function" ? userMod.onPreInference : null;
     if (!fn) return { action: "pass" };
-    return await fn(payload.request, makeCtx({ stage: "pre", principal: payload.principal }, this.env), this.env);
+    const callEnv = this.#callEnv(telemetryBinding);
+    return await fn(payload.request, makeCtx({ stage: "pre", principal: payload.principal }, callEnv), callEnv);
   }
 
-  async runPost(payload) {
+  async runPost(payload, telemetryBinding) {
     const fn = typeof userMod?.onPostStream === "function" ? userMod.onPostStream : null;
     if (!fn) return { mutated: false, aborted: false, events: payload.events };
+    const callEnv = this.#callEnv(telemetryBinding);
     const ctx = makeCtx({
       stage: "post",
       principal: payload.principal,
       upstream: payload.upstream,
       model: payload.model,
       holdbackBytes: payload.holdback_bytes || 0,
-    }, this.env);
-    return await fn(payload.events, ctx, this.env);
+    }, callEnv);
+    return await fn(payload.events, ctx, callEnv);
   }
 }
 
@@ -558,79 +559,102 @@ function stepCacheKey(step) {
   return `${step.name}:${step.code_sha256}:${step.manifest_sha256}:${step.mode}:${step.secrets_sha256 || ""}`;
 }
 
-function loadDynamicWorker(env, ctx, step) {
-  const cacheKey = stepCacheKey(step);
-  return env.LOADER.get(cacheKey, async () => {
-    const caps = step.manifest?.capabilities || {};
-    const httpCap = caps.http || { enabled: false };
-    const globalOutbound = httpCap.enabled
-      ? ctx.exports.EgressProxy({
-          props: {
-            interceptorId: step.name,
-            policy: httpCap,
-            mode: step.mode,
-            secrets: step.host_secrets || {},
-            budgetKey: cacheKey,
-          },
-        })
-      : null;
-
-    const envBindings = {
-      TELEMETRY: ctx.exports.TelemetryBinding({
-        props: {
-          interceptorId: step.name,
-          version: (step.code_sha256 || "").slice(0, 12),
-          policy: caps.telemetry || { logs: true, otel: false },
-          budgetKey: cacheKey,
-        },
-      }),
-    };
-
-    if (caps.crypto?.enabled) {
-      envBindings.CRYPTO = ctx.exports.CryptoBinding({
-        props: {
-          interceptorId: step.name,
-          policy: caps.crypto,
-          hostKeys: step.host_keys || {},
-        },
-      });
-    }
-
-    return {
-      compatibilityDate: "2026-12-29",
-      mainModule: "__bootstrap.js",
-      modules: {
-        "__lockdown.js": buildLockdownModule(step.manifest),
-        "__bootstrap.js": buildBootstrapShim(),
-        "interceptor.js": step.code,
-      },
-      env: envBindings,
-      globalOutbound,
-      tails: [
-        ctx.exports.InterceptorTail({
-          props: {
-            interceptorId: step.name,
-            version: (step.code_sha256 || "").slice(0, 12),
-          },
-        }),
-      ],
-    };
+function makeTelemetryBinding(ctx, step, invocationId) {
+  const caps = step.manifest?.capabilities || {};
+  return ctx.exports.TelemetryBinding({
+    props: {
+      interceptorId: step.name,
+      version: (step.code_sha256 || "").slice(0, 12),
+      policy: caps.telemetry || { logs: true, otel: false },
+      invocationId,
+    },
   });
 }
 
-async function runWithStepBudget(step, fn) {
-  const key = stepCacheKey(step);
-  const maxEgress = step.manifest?.capabilities?.http?.max_requests ?? 2;
-  const maxMetrics = step.manifest?.capabilities?.telemetry?.max_custom_metrics ?? 4;
-  beginInvocationBudget(key, maxEgress, maxMetrics);
+function buildWorkerSpec(ctx, step, invocationId) {
+  const caps = step.manifest?.capabilities || {};
+  const httpCap = caps.http || { enabled: false };
+  const globalOutbound = httpCap.enabled
+    ? ctx.exports.EgressProxy({
+        props: {
+          interceptorId: step.name,
+          policy: httpCap,
+          mode: step.mode,
+          secrets: step.host_secrets || {},
+          invocationId,
+        },
+      })
+    : null;
+
+  const envBindings = {};
+  if (httpCap.enabled) {
+    envBindings.TELEMETRY = makeTelemetryBinding(ctx, step, invocationId);
+  }
+  if (caps.crypto?.enabled) {
+    envBindings.CRYPTO = ctx.exports.CryptoBinding({
+      props: {
+        interceptorId: step.name,
+        policy: caps.crypto,
+        hostKeys: step.host_keys || {},
+      },
+    });
+  }
+
+  return {
+    compatibilityDate: "2026-12-29",
+    mainModule: "__bootstrap.js",
+    modules: {
+      "__lockdown.js": buildLockdownModule(step.manifest),
+      "__bootstrap.js": buildBootstrapShim(),
+      "interceptor.js": step.code,
+    },
+    env: envBindings,
+    globalOutbound,
+    tails: [
+      ctx.exports.InterceptorTail({
+        props: {
+          interceptorId: step.name,
+          version: (step.code_sha256 || "").slice(0, 12),
+        },
+      }),
+    ],
+  };
+}
+
+function loadDynamicWorker(env, ctx, step, invocationId) {
+  if (step.manifest?.capabilities?.http?.enabled) {
+    // Load an isolated per-invocation worker so EgressProxy binds exclusively to this invocationId.
+    return {
+      stub: env.LOADER.load(buildWorkerSpec(ctx, step, invocationId)),
+      telemetryBinding: undefined,
+    };
+  }
+  // Keep network-blind isolates warm via LOADER.get and pass a per-invocation TelemetryBinding RPC stub.
+  const cacheKey = stepCacheKey(step);
+  const stub = env.LOADER.get(cacheKey, async () => buildWorkerSpec(ctx, step, null));
+  return {
+    stub,
+    telemetryBinding: makeTelemetryBinding(ctx, step, invocationId),
+  };
+}
+
+async function runWithStepBudget(env, ctx, step, fn) {
+  const invocationId = crypto.randomUUID();
+  const maxEgress = normalizeBudgetLimit(step.manifest?.capabilities?.http?.max_requests, 2);
+  const maxMetrics = normalizeBudgetLimit(step.manifest?.capabilities?.telemetry?.max_custom_metrics, 4);
+  beginInvocationBudget(invocationId, maxEgress, maxMetrics);
   try {
-    return await fn();
+    const { stub, telemetryBinding } = loadDynamicWorker(env, ctx, step, invocationId);
+    const ep = stub.getEntrypoint("WeirHookEntrypoint");
+    return await fn(ep, telemetryBinding);
   } finally {
-    endInvocationBudget(key, maxEgress, maxMetrics);
+    endInvocationBudget(invocationId);
   }
 }
 
 async function withTimeout(promise, timeoutMs) {
+  // Absorb late rejections from an orphaned RPC if timeoutPromise wins the race.
+  Promise.resolve(promise).catch(() => {});
   let timer;
   const timeoutPromise = new Promise((_, reject) => {
     timer = setTimeout(() => reject(new Error(`timeout after ${timeoutMs}ms`)), timeoutMs);
@@ -714,10 +738,8 @@ async function handleAuth(body, env, ctx) {
     const tapPayload = structuredClone(buildAuthPayloadForStep(body, tapStep));
     ctx.waitUntil((async () => {
       try {
-        await runWithStepBudget(tapStep, async () => {
-          const stub = loadDynamicWorker(env, ctx, tapStep);
-          const ep = stub.getEntrypoint("WeirHookEntrypoint");
-          await withTimeout(ep.runAuth(tapPayload), tapStep.timeout_ms || 1500);
+        await runWithStepBudget(env, ctx, tapStep, async (ep, telemetryBinding) => {
+          await withTimeout(ep.runAuth(tapPayload, telemetryBinding), tapStep.timeout_ms || 1500);
         });
       } catch (err) {
         console.warn(JSON.stringify({
@@ -738,10 +760,8 @@ async function handleAuth(body, env, ctx) {
     const t0 = performance.now();
     try {
       const payloadForStep = buildAuthPayloadForStep(body, step);
-      const res = await runWithStepBudget(step, async () => {
-        const stub = loadDynamicWorker(env, ctx, step);
-        const ep = stub.getEntrypoint("WeirHookEntrypoint");
-        return await withTimeout(ep.runAuth(payloadForStep), step.timeout_ms || 40);
+      const res = await runWithStepBudget(env, ctx, step, async (ep, telemetryBinding) => {
+        return await withTimeout(ep.runAuth(payloadForStep, telemetryBinding), step.timeout_ms || 40);
       });
       const elapsed = Number((performance.now() - t0).toFixed(3));
       const canMutate = Boolean(step.manifest?.capabilities?.mutate);
@@ -816,25 +836,29 @@ async function handlePre(body, env, ctx) {
   let elapsedInlineBudget = 0;
   const budgetMs = body.inline_budget_ms || 150;
 
-  // Fire tap interceptors asynchronously on an immutable snapshot with zero impact on TTFT
-  const preTapSnapshot = structuredClone(currentReq);
-  for (const tapStep of body.tap_steps || []) {
-    ctx.waitUntil((async () => {
-      try {
-        await runWithStepBudget(tapStep, async () => {
-          const stub = loadDynamicWorker(env, ctx, tapStep);
-          const ep = stub.getEntrypoint("WeirHookEntrypoint");
-          await withTimeout(ep.runPre({ request: preTapSnapshot, principal: body.principal }), tapStep.timeout_ms || 1500);
-        });
-      } catch (err) {
-        console.warn(JSON.stringify({
-          event: "weir.tap.error",
-          stage: "pre",
-          interceptor: tapStep.name,
-          error: redactString(String(err)),
-        }));
-      }
-    })());
+  // Fire tap interceptors asynchronously on an immutable snapshot only when tap steps exist.
+  const tapSteps = Array.isArray(body.tap_steps) ? body.tap_steps : [];
+  if (tapSteps.length > 0) {
+    const preTapSnapshot = structuredClone(currentReq);
+    for (const tapStep of tapSteps) {
+      ctx.waitUntil((async () => {
+        try {
+          await runWithStepBudget(env, ctx, tapStep, async (ep, telemetryBinding) => {
+            await withTimeout(
+              ep.runPre({ request: preTapSnapshot, principal: body.principal }, telemetryBinding),
+              tapStep.timeout_ms || 1500,
+            );
+          });
+        } catch (err) {
+          console.warn(JSON.stringify({
+            event: "weir.tap.error",
+            stage: "pre",
+            interceptor: tapStep.name,
+            error: redactString(String(err)),
+          }));
+        }
+      })());
+    }
   }
 
   for (const step of body.inline_steps || []) {
@@ -857,11 +881,9 @@ async function handlePre(body, env, ctx) {
 
     const t0 = performance.now();
     try {
-      const res = await runWithStepBudget(step, async () => {
-        const stub = loadDynamicWorker(env, ctx, step);
-        const ep = stub.getEntrypoint("WeirHookEntrypoint");
+      const res = await runWithStepBudget(env, ctx, step, async (ep, telemetryBinding) => {
         return await withTimeout(
-          ep.runPre({ request: currentReq, principal: body.principal }),
+          ep.runPre({ request: currentReq, principal: body.principal }, telemetryBinding),
           step.timeout_ms || 50,
         );
       });
@@ -942,42 +964,46 @@ async function handlePostStream(body, env, ctx) {
   let currentEvents = Array.isArray(body.events) ? body.events : [];
   let mutated = false;
 
-  // Fan out tap interceptors asynchronously via ctx.waitUntil() so TTFT & stream speed stay unaffected
-  const tapSnapshot = structuredClone(currentEvents);
-  for (const tapStep of body.tap_steps || []) {
-    ctx.waitUntil((async () => {
-      const t0 = performance.now();
-      try {
-        await runWithStepBudget(tapStep, async () => {
-          const stub = loadDynamicWorker(env, ctx, tapStep);
-          const ep = stub.getEntrypoint("WeirHookEntrypoint");
-          await withTimeout(
-            ep.runPost({
-              events: tapSnapshot,
-              principal: body.principal,
-              upstream: body.upstream,
-              model: body.model,
-              holdback_bytes: 0,
-            }),
-            tapStep.timeout_ms || 1500,
-          );
-        });
-        console.log(JSON.stringify({
-          event: "weir.tap.complete",
-          stage: "post",
-          interceptor: tapStep.name,
-          duration_ms: Number((performance.now() - t0).toFixed(3)),
-        }));
-      } catch (err) {
-        console.warn(JSON.stringify({
-          event: "weir.tap.error",
-          stage: "post",
-          interceptor: tapStep.name,
-          error: redactString(String(err)),
-          duration_ms: Number((performance.now() - t0).toFixed(3)),
-        }));
-      }
-    })());
+  // Fan out tap interceptors asynchronously via ctx.waitUntil() only when tap steps exist.
+  const tapSteps = Array.isArray(body.tap_steps) ? body.tap_steps : [];
+  if (tapSteps.length > 0) {
+    const tapSnapshot = structuredClone(currentEvents);
+    for (const tapStep of tapSteps) {
+      ctx.waitUntil((async () => {
+        const t0 = performance.now();
+        try {
+          await runWithStepBudget(env, ctx, tapStep, async (ep, telemetryBinding) => {
+            await withTimeout(
+              ep.runPost(
+                {
+                  events: tapSnapshot,
+                  principal: body.principal,
+                  upstream: body.upstream,
+                  model: body.model,
+                  holdback_bytes: 0,
+                },
+                telemetryBinding,
+              ),
+              tapStep.timeout_ms || 1500,
+            );
+          });
+          console.log(JSON.stringify({
+            event: "weir.tap.complete",
+            stage: "post",
+            interceptor: tapStep.name,
+            duration_ms: Number((performance.now() - t0).toFixed(3)),
+          }));
+        } catch (err) {
+          console.warn(JSON.stringify({
+            event: "weir.tap.error",
+            stage: "post",
+            interceptor: tapStep.name,
+            error: redactString(String(err)),
+            duration_ms: Number((performance.now() - t0).toFixed(3)),
+          }));
+        }
+      })());
+    }
   }
 
   let elapsedInlineBudget = 0;
@@ -1003,17 +1029,18 @@ async function handlePostStream(body, env, ctx) {
 
     const t0 = performance.now();
     try {
-      const res = await runWithStepBudget(step, async () => {
-        const stub = loadDynamicWorker(env, ctx, step);
-        const ep = stub.getEntrypoint("WeirHookEntrypoint");
+      const res = await runWithStepBudget(env, ctx, step, async (ep, telemetryBinding) => {
         return await withTimeout(
-          ep.runPost({
-            events: currentEvents,
-            principal: body.principal,
-            upstream: body.upstream,
-            model: body.model,
-            holdback_bytes: step.holdback_bytes || 0,
-          }),
+          ep.runPost(
+            {
+              events: currentEvents,
+              principal: body.principal,
+              upstream: body.upstream,
+              model: body.model,
+              holdback_bytes: step.holdback_bytes || 0,
+            },
+            telemetryBinding,
+          ),
           step.timeout_ms || 50,
         );
       });
