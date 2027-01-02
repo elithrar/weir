@@ -10,4 +10,5 @@ dist/
 .astro/
 .cloudflare/
 docs/public/schemas/
+docs/public/types/
 .DS_Store

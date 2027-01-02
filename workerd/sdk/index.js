@@ -8,6 +8,13 @@
  */
 
 /**
+ * Zero-overhead identity helper for typing a Weir interceptor module export.
+ */
+export function defineInterceptor(interceptor) {
+  return interceptor;
+}
+
+/**
  * Runs a cross-chunk streaming transform with a sliding `holdbackBytes` lookahead window
  * so redaction patterns (SSNs, API keys, secrets) spanning token boundaries are caught cleanly.
  */

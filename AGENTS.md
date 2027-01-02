@@ -5,7 +5,7 @@ Concise working guide for coding agents modifying **Weir** (`github.com/elithrar
 ## Architecture & Layout
 
 - `src/` — Blood (`blood` v0.0.30+) gateway core: ingress, TLS/AWS-LC, JSONC parsing/validation (`jsonc.blood`, `config.blood`), 3-tier auth & cryptographic JWT verification (`auth.blood`), rule matching (`rules.blood`), zero-loss / IR protocol translation (`ir.blood`, `proxy.blood`), OTel/Prometheus histograms (`telemetry.blood`), and `workerd` IPC/supervision (`workerd.blood`, `main.blood`).
-- `workerd/` — Local `workerd` Dispatcher (`dispatcher.js`) and SDK (`sdk/index.js`). Uses `WorkerLoader` (`env.LOADER.get(cacheKey, ...)`) to run hot-reloadable JS/TS interceptors in isolated V8 isolates.
+- `workerd/` — Local `workerd` Dispatcher (`dispatcher.js`) and `@weir/sdk` (`sdk/index.js`, `sdk/index.d.ts`, `sdk/package.json`; types also published at `https://weir.questionable.services/types/weir-sdk.d.ts`). Uses `WorkerLoader` (`env.LOADER.get(cacheKey, ...)`) to run hot-reloadable JS/TS interceptors in isolated V8 isolates.
 - `examples/*` — Self-contained examples; each directory must stay isolated with its own `weir.jsonc`, `interceptors/`, and `README.md`.
 - `schemas/` — JSON Schema (Draft 2020-12) definitions for `weir.jsonc` (`schemas/weir.schema.json`) and interceptor manifests (`schemas/manifest.schema.json`), also published at `https://weir.questionable.services/schemas/`.
 - `docs/` — Single-page static Astro site styled with vendored `elithrar/oscilloscope` (`docs/vendor/oscilloscope/`), deployed to Cloudflare Workers Static Assets (`weir-docs` → `weir.questionable.services`).

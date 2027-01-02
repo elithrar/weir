@@ -1,0 +1,24 @@
+{
+  "name": "@weir/sdk",
+  "version": "0.1.2",
+  "description": "Lightweight runtime helpers and TypeScript definitions for authoring Weir Dynamic Worker interceptors.",
+  "license": "BSD-3-Clause",
+  "type": "module",
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.js"
+    }
+  },
+  "files": [
+    "index.js",
+    "index.d.ts"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/elithrar/weir.git",
+    "directory": "workerd/sdk"
+  }
+}

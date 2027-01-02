@@ -611,6 +611,7 @@ cd docs && npm ci && npm run build`;
       and OpenCode, even when translating across providers.
     </p>
     <ul class="osc-list">
+      <li><strong>TypeScript SDK</strong>: use <a href="/types/weir-sdk.d.ts"><code>weir-sdk.d.ts</code></a> (bundled from <code>workerd/sdk</code>) for typed hooks, payloads, stage contexts, and <code>defineInterceptor()</code>.</li>
       <li><strong>Streaming lookahead</strong>: post hooks get a configurable sliding holdback window (64 bytes below) so secrets split across SSE chunks don't slip through.</li>
       <li><strong>Tri-state auth</strong>: auth hooks return <code>ctx.allow()</code>, <code>ctx.deny()</code> (hard reject, never falls back), or <code>ctx.abstain()</code>.</li>
     </ul>

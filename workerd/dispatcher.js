@@ -503,7 +503,14 @@ function makeCtx(meta, env) {
     pass: () => ({ action: "pass" }),
     mutate: (patch) => ({ action: "mutate", ...patch }),
     reject: (status, code, message) => ({ action: "reject", status, code, message }),
-    abort: (status, code, message) => ({ action: "abort", status, code, message }),
+    abort: (status = 451, code = "policy_violation", message = "Aborted by post-inference interceptor") => ({
+      aborted: true,
+      abort_status: status,
+      abort_code: code,
+      abort_message: message,
+      mutated: false,
+      events: [],
+    }),
     allow: (patch = {}) => ({ decision: "allow", ...patch }),
     abstain: () => ({ decision: "abstain" }),
     deny: (status = 403, reason = "forbidden") => ({ decision: "reject", status, reason }),
@@ -1014,13 +1021,13 @@ async function handlePostStream(body, env, ctx) {
       elapsedInlineBudget += elapsed;
       const canMutate = Boolean(step.manifest?.capabilities?.mutate);
 
-      if (res?.aborted && canMutate) {
+      if ((res?.aborted || res?.action === "abort") && canMutate) {
         timings.push({ id: step.name, mode: "inline", duration_ms: elapsed, outcome: "abort", max_batch_ms: elapsed, error: "" });
         return Response.json({
           aborted: true,
-          abort_status: res.abort_status || 451,
-          abort_code: res.abort_code || "policy_violation",
-          abort_message: redactString(res.abort_message || "Aborted by post-inference interceptor"),
+          abort_status: res.abort_status || res.status || 451,
+          abort_code: res.abort_code || res.code || "policy_violation",
+          abort_message: redactString(res.abort_message || res.message || "Aborted by post-inference interceptor"),
           mutated: false,
           events: [],
           timings,

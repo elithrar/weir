@@ -5,8 +5,9 @@
   "type": "module",
   "scripts": {
     "sync:schemas": "node -e \"import('node:fs').then(fs=>{if(!fs.existsSync('../schemas'))return;fs.mkdirSync('public/schemas',{recursive:true});for(const f of fs.readdirSync('../schemas'))if(f.endsWith('.json'))fs.copyFileSync('../schemas/'+f,'public/schemas/'+f);})\"",
-    "prebuild": "npm run sync:schemas",
-    "dev": "npm run sync:schemas && astro dev",
+    "sync:types": "node -e \"import('node:fs').then(fs=>{if(!fs.existsSync('../workerd/sdk/index.d.ts'))return;fs.mkdirSync('public/types',{recursive:true});fs.copyFileSync('../workerd/sdk/index.d.ts','public/types/weir-sdk.d.ts');})\"",
+    "prebuild": "npm run sync:schemas && npm run sync:types",
+    "dev": "npm run sync:schemas && npm run sync:types && astro dev",
     "build": "astro build",
     "preview": "astro preview",
     "deploy": "npm run build && cf deploy ./dist"

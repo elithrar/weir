@@ -21,18 +21,33 @@ const usageSnippet = `// weir.jsonc
   "stages": ["pre", "post"],
   "capabilities": { "mutate": true, "http": { "enabled": false } }
 }`;
+
+const typesSnippet = `// interceptors/my-hook/index.ts
+import { defineInterceptor, transformTextStream } from "@weir/sdk";
+
+export default defineInterceptor({
+  async onPreInference(req, ctx) {
+    if (req.input_text.includes("BLOCK_ME")) {
+      return ctx.reject(403, "blocked", "Request blocked by policy");
+    }
+    return ctx.pass();
+  },
+  async onPostStream(events, ctx) {
+    return transformTextStream(events, (chunk) => chunk.replace(/\\b\\d{3}-\\d{2}-\\d{4}\\b/g, "[REDACTED]"), ctx.holdbackBytes);
+  },
+});`;
 ---
 
 <DocsLayout
-  title="weir — configuration schemas"
-  description="JSON Schema Draft 2020-12 definitions for weir.jsonc and interceptor manifest.jsonc files."
+  title="weir — schemas & TypeScript types"
+  description="JSON Schema Draft 2020-12 definitions for weir.jsonc and manifest.jsonc, plus TypeScript types for Weir interceptors."
 >
   <header class="osc-hero">
-    <p class="osc-kicker">json schema draft 2020-12</p>
-    <h1>Configuration Schemas</h1>
+    <p class="osc-kicker">json schema draft 2020-12 &amp; typescript</p>
+    <h1>Schemas &amp; Types</h1>
     <p class="osc-lead">
-      Weir publishes JSON Schemas for both gateway configs and interceptor manifests so editors
-      and coding agents can validate every field offline.
+      Weir publishes JSON Schemas for gateway configs and interceptor manifests, plus TypeScript
+      definitions for authoring interceptors so editors and coding agents have the full contract offline.
     </p>
     <p class="osc-lead">
       <a href="/">← Back to Weir docs</a>
@@ -41,15 +56,15 @@ const usageSnippet = `// weir.jsonc
 
   <section class="osc-section" id="schema-files">
     <div class="osc-section-head">
-      <h2>Published Schemas</h2>
+      <h2>Published Schemas &amp; Types</h2>
     </div>
-    <p>Fetch either schema directly over HTTPS or point <code>$schema</code> at its URL.</p>
+    <p>Fetch any file directly over HTTPS or point <code>$schema</code> / your TypeScript config at its URL.</p>
 
     <div class="osc-table-wrap" tabindex="0">
       <table class="isolate">
         <thead>
           <tr>
-            <th>Config File</th>
+            <th>Artifact</th>
             <th>Published URL</th>
             <th>Covers</th>
           </tr>
@@ -58,12 +73,17 @@ const usageSnippet = `// weir.jsonc
           <tr>
             <td><code>weir.jsonc</code></td>
             <td><a href="/schemas/weir.schema.json"><code>https://weir.questionable.services/schemas/weir.schema.json</code></a></td>
-            <td>Server, workerd, telemetry, auth, upstreams, model routes, and rules.</td>
+            <td>Server, workerd, telemetry, auth, upstreams, model routes, rules, and <code>interceptor_grants</code>.</td>
           </tr>
           <tr>
             <td><code>manifest.jsonc</code></td>
             <td><a href="/schemas/manifest.schema.json"><code>https://weir.questionable.services/schemas/manifest.schema.json</code></a></td>
-            <td>Per-interceptor stages, default-deny capabilities, egress rules, and limits.</td>
+            <td>Per-interceptor stages, default-deny capabilities, egress rules, auth visibility, and limits.</td>
+          </tr>
+          <tr>
+            <td><code>@weir/sdk</code></td>
+            <td><a href="/types/weir-sdk.d.ts"><code>https://weir.questionable.services/types/weir-sdk.d.ts</code></a></td>
+            <td><code>WeirInterceptor</code>, <code>AuthRequest</code>, <code>CanonicalRequest</code>, <code>CanonicalEvent</code>, stage contexts, and host bindings.</td>
           </tr>
         </tbody>
       </table>
@@ -77,5 +97,17 @@ const usageSnippet = `// weir.jsonc
     <p>Weir ignores the top-level <code>$schema</code> key during <code>weir check</code> and hot-reloads.</p>
 
     <CodeBlock name="schema-usage.jsonc" lang="jsonc" code={usageSnippet} lineNumbers={false} />
+  </section>
+
+  <section class="osc-section" id="types-usage">
+    <div class="osc-section-head">
+      <h2>Typing Interceptors in TypeScript</h2>
+    </div>
+    <p>
+      Import from <code>workerd/sdk</code> locally (or download <a href="/types/weir-sdk.d.ts"><code>weir-sdk.d.ts</code></a>)
+      for full autocomplete on hooks, payloads, and host bindings.
+    </p>
+
+    <CodeBlock name="index.ts" lang="ts" code={typesSnippet} lineNumbers={false} />
   </section>
 </DocsLayout>

@@ -825,6 +825,64 @@ async function main() {
     assert.ok(!JSON.stringify(crashJson).includes("sk-leaked-in-exc-99999999"), "Raw exception token leaked in response JSON!");
     assert.ok(!JSON.stringify(crashJson).includes("WEIR_KEY_TOPSECRET"), "Env var name leaked in response JSON!");
 
+    // S8 (SDK + ctx.abort() in onPostStream):
+    const sdkMod = await import(path.join(ROOT, "workerd/sdk/index.js"));
+    const sampleHook = sdkMod.defineInterceptor({ onPreInference: () => ({ action: "pass" }) });
+    assert.equal(typeof sampleHook.onPreInference, "function");
+    const streamRes = sdkMod.transformTextStream(
+      [
+        { event_type: "text_delta", delta: "ssn 123-", raw_sse: "", input_tokens: 0, output_tokens: 0 },
+        { event_type: "text_delta", delta: "45-6789", raw_sse: "", input_tokens: 0, output_tokens: 0 },
+      ],
+      (s) => s.replace(/\d{3}-\d{2}-\d{4}/g, "[REDACTED]"),
+      32,
+    );
+    assert.equal(streamRes.mutated, true);
+    assert.equal(streamRes.aborted, false);
+    assert.ok(streamRes.events.map((e) => e.delta).join("").includes("[REDACTED]"));
+
+    const postAbortRes = await fetch(`${workerdUrl}/dispatch/post-stream`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${ipcToken}` },
+      body: JSON.stringify({
+        ingress_protocol: "openai_responses",
+        upstream: "openai",
+        model: "gpt-5",
+        principal: { user: "alice", groups: ["default"], key_fingerprint: "", auth_source: "passthrough", upstream_user_hash: "" },
+        inline_budget_ms: 200,
+        inline_steps: [
+          {
+            name: "abort-probe",
+            mode: "inline",
+            timeout_ms: 150,
+            failure: "fail_closed",
+            code_sha256: "ab1",
+            manifest_sha256: "abm1",
+            secrets_sha256: "",
+            code: `export default {
+              async onPostStream(events, ctx) {
+                return ctx.abort(451, "pii_abort", "Blocked sensitive output");
+              }
+            };`,
+            manifest: {
+              name: "abort-probe",
+              entry: "index.js",
+              stages: ["post"],
+              capabilities: { mutate: true, http: { enabled: false }, crypto: { enabled: false } },
+            },
+            host_secrets: {},
+            host_keys: {},
+          },
+        ],
+        tap_steps: [],
+        events: [{ event_type: "text_delta", delta: "secret", raw_sse: "", input_tokens: 0, output_tokens: 0 }],
+      }),
+    });
+    const postAbortJson = await postAbortRes.json();
+    assert.equal(postAbortJson.aborted, true, `ctx.abort() did not abort post stream: ${JSON.stringify(postAbortJson)}`);
+    assert.equal(postAbortJson.abort_status, 451);
+    assert.equal(postAbortJson.abort_code, "pii_abort");
+
     // Test D: Built-in Prometheus/OTel metrics wrapper + bounded model cardinality
     const metricsRes = await fetch(`${weirUrl}/metrics`);
     assert.equal(metricsRes.status, 200);
